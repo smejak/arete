@@ -30,7 +30,7 @@ export const lucideIcon = (name: string) => LUCIDE_PREFIX + name
 type IconComponent = ComponentType<LucideProps>
 const cache = new Map<string, IconComponent>()
 function resolve(name: string): IconComponent | null {
-  const factory = imports[name]
+  const factory = Object.hasOwn(imports, name) ? imports[name] : undefined
   if (!factory) return null
   let c = cache.get(name)
   if (!c) {

@@ -10,6 +10,7 @@ import { diffDecorations, StepDiff, stepDiffKey, STEP_FLASH_MS } from '../editor
 import { PageIcon } from '../lib/icon'
 import { COVERS } from '../lib/covers'
 import { cx } from '../lib/util'
+import { ownValue } from '../lib/safe-json'
 
 const EMPTY_DOC: JSONContent = { type: 'doc', content: [{ type: 'paragraph' }] }
 
@@ -19,6 +20,7 @@ const CAUSE_LABEL: Record<PageVersion['cause'], string> = {
   card: 'card activity',
   interval: 'timed save',
   switch: 'left page',
+  manual: 'saved by hand',
   restore: 'restored',
   'pre-restore': 'before restore',
 }
@@ -55,7 +57,7 @@ export function HistoryStepper() {
   // versioned, and both are the frame rather than the contents. Taking them
   // live is what keeps this looking like the page the reader was just on.
   const page = useStore(s => (pageId ? s.pages[pageId] : undefined))
-  const cover = page?.cover ? COVERS[page.cover] : null
+  const cover = page?.cover ? ownValue(COVERS, page.cover) : null
 
   // Read once per open. The list must not shift under the reader mid-step, and
   // checking out appends to it — re-reading would move the ground they are

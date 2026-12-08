@@ -1,9 +1,10 @@
-import { Fragment, useRef, useState } from 'react'
+import { Fragment, Suspense, lazy, useRef, useState } from 'react'
 import {
   BarChart3,
   Check,
   Copy,
   GraduationCap,
+  FileCode,
   Link2,
   History,
   Layers,
@@ -19,7 +20,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useStore } from '../store/store'
-import type { FontKey, Page } from '../store/types'
+import type { FontKey } from '../store/types'
 import { ancestorsOf, descendantsOf, wordCount } from '../lib/tree'
 import { cx, fmtRelative } from '../lib/util'
 import { PageIcon, iconText } from '../lib/icon'
@@ -27,7 +28,9 @@ import { copyText, pageMarkdown } from '../lib/copy'
 import { recordPageVersion } from '../lib/history'
 import { Menu, Popover } from './Popover'
 import { PageHistoryModal } from './PageHistoryModal'
-import { ShareModal } from './ShareModal'
+
+// Carries the HTML exporter, which embeds every stylesheet as a string.
+const ShareModal = lazy(() => import('./ShareModal').then(m => ({ default: m.ShareModal })))
 
 const VIEW_META = {
   review: { icon: GraduationCap, label: 'Review' },
@@ -41,7 +44,8 @@ const FONTS: { key: FontKey; label: string }[] = [
   { key: 'mono', label: 'Mono' },
 ]
 
-export function Topbar({ page }: { page: Page | null }) {
+export function Topbar() {
+  const page = useStore(s => (s.activePageId ? s.pages[s.activePageId] ?? null : null))
   const pages = useStore(s => s.pages)
   const theme = useStore(s => s.theme)
   const toggleTheme = useStore(s => s.toggleTheme)
@@ -66,12 +70,15 @@ export function Topbar({ page }: { page: Page | null }) {
 
   const copyRefsAsText = useStore(s => s.copyRefsAsText)
   const setCopyRefsAsText = useStore(s => s.setCopyRefsAsText)
+  const copyAsMarkdown = useStore(s => s.copyAsMarkdown)
+  const setCopyAsMarkdown = useStore(s => s.setCopyAsMarkdown)
+  const expandScope = useStore(s => s.expandScope)
   const tagRegistry = useStore(s => s.tagRegistry)
 
   const copyPage = async () => {
     if (!page) return
     const ok = await copyText(
-      pageMarkdown(page, pages, tagRegistry, { expandRefs: copyRefsAsText }),
+      pageMarkdown(page, pages, tagRegistry, { expandRefs: copyRefsAsText, scope: expandScope }),
     )
     if (!ok) return
     setCopied(true)
@@ -88,16 +95,11 @@ export function Topbar({ page }: { page: Page | null }) {
   const hidden = compress ? trail.slice(1, -2) : []
 
   const fav = page ? favorites.includes(page.id) : false
-  const subCount = page ? descendantsOf(pages, page.id).length : 0
-
-  /** When the menu last closed. The popover dismisses on the pointerdown that
-   * lands outside it — including the one on this very button — and the click
-   * that follows would open it straight back up, so the menu appeared to
-   * flash rather than toggle. Swallow that one click. */
-  const menuClosedAt = useRef(0)
+  // Only the delete-confirm copy needs this, and descendantsOf re-sorts the
+  // whole map per node — don't pay for it on every ordinary render.
+  const subCount = confirming && page ? descendantsOf(pages, page.id).length : 0
 
   const closeMenu = () => {
-    menuClosedAt.current = Date.now()
     setMenuAt(null)
     setConfirming(false)
   }
@@ -176,7 +178,6 @@ export function Topbar({ page }: { page: Page | null }) {
             type="button"
             className="icon-btn"
             onClick={e => {
-              if (Date.now() - menuClosedAt.current < 250) return
               setMenuAt(e.currentTarget.getBoundingClientRect())
             }}
             title="Page options"
@@ -189,7 +190,11 @@ export function Topbar({ page }: { page: Page | null }) {
       {historyOpen && page && (
         <PageHistoryModal pageId={page.id} onClose={() => setHistoryOpen(false)} />
       )}
-      {shareOpen && page && <ShareModal pageId={page.id} onClose={() => setShareOpen(false)} />}
+      {shareOpen && page && (
+        <Suspense fallback={null}>
+          <ShareModal pageId={page.id} onClose={() => setShareOpen(false)} />
+        </Suspense>
+      )}
 
       {overflowAt && (
         <Popover anchor={overflowAt} onClose={() => setOverflowAt(null)}>
@@ -302,8 +307,16 @@ export function Topbar({ page }: { page: Page | null }) {
                     kind: 'toggle' as const,
                     icon: Link2,
                     label: 'Expand references',
+                    hint: 'scope in ⌘,',
                     on: copyRefsAsText,
                     onSelect: () => setCopyRefsAsText(!copyRefsAsText),
+                  },
+                  {
+                    kind: 'toggle' as const,
+                    icon: FileCode,
+                    label: 'Copy as markdown',
+                    on: copyAsMarkdown,
+                    onSelect: () => setCopyAsMarkdown(!copyAsMarkdown),
                   },
                   { kind: 'sep' as const },
                   {

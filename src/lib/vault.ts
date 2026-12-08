@@ -13,7 +13,14 @@ import {
   type FolderFS,
 } from './fs-adapter'
 import { markdownToDoc, pageToMarkdown, sanitizeFilename } from './markdown'
-import { getMedia, importMedia, mediaFilename, parseMediaFilename } from './media'
+import {
+  collectMediaRefs,
+  getMedia,
+  importMedia,
+  listMediaIds,
+  mediaFilename,
+  parseMediaFilename,
+} from './media'
 import {
   decodeCardsFile,
   decodeDeviceFile,
@@ -21,12 +28,15 @@ import {
   EMPTY_CARD_SET,
   encodeCardsFile,
   encodeDeviceFile,
+  mergeDeckMutes,
   mergeManyCardSets,
   mergeManyLogs,
+  mutedFromLog,
   type CardSet,
   type DeviceState,
 } from './srs-sync'
-import { childrenOf, type Pages } from './tree'
+import { isUnsafeKey, parseUntrustedJson } from './safe-json'
+import { childIdsOf, childrenOf, type Pages } from './tree'
 import type { TagDef } from './tags'
 
 /**
@@ -113,13 +123,18 @@ function noteWrite(key: string) {
 /** File path (segments) for every page: roots at the top, children inside a
  * folder named like their parent's file. Duplicate titles get " 2", " 3"… */
 function computePaths(pages: Pages): Map<string, string[]> {
+  // The shared child index: one grouping pass per pages snapshot (cached),
+  // where childrenOf() per node re-filtered and re-sorted the whole map —
+  // O(n²·log n) on every sync pass. It also keeps sibling order defined in
+  // exactly one place, so vault paths can't drift from the sidebar's order.
   const paths = new Map<string, string[]>()
   const walk = (parentId: string | null, prefix: string[]) => {
     const used = new Set<string>()
     // "media" is reserved at the root for the blob mirror — a page with
     // that title writes to "media 2" instead of colliding with it.
     if (parentId === null) used.add('media')
-    for (const page of childrenOf(pages, parentId)) {
+    for (const id of childIdsOf(pages, parentId)) {
+      const page = pages[id]
       const base = sanitizeFilename(page.title || 'Untitled')
       let candidate = base
       let n = 2
@@ -137,25 +152,59 @@ function computePaths(pages: Pages): Map<string, string[]> {
  * bytes come from IndexedDB and are immutable per id, so presence is enough. */
 const MEDIA_SENTINEL = '\u0000media:'
 
-/** Media ids (→ display name) referenced by any page's image/html/audio blocks
- * or by card front/back markdown (cards serialize embeds as media/ links). */
-const MEDIA_NODES = new Set(['imageBlock', 'htmlBlock', 'audioBlock'])
+/** Media refs depend only on a page's own doc, and page objects are replaced
+ * immutably on edit — cache per page object so a sync pass only re-walks the
+ * pages that actually changed since the last one. */
+const mediaRefCache = new WeakMap<Page, [string, string][]>()
+
+function pageMediaRefs(page: Page): [string, string][] {
+  const hit = mediaRefCache.get(page)
+  if (hit) return hit
+  const refs = collectMediaRefs(page.content)
+  mediaRefCache.set(page, refs)
+  return refs
+}
 
 function referencedMedia(pages: Pages, cardMarkdown: string[]): Map<string, string> {
   const out = new Map<string, string>()
-  const walk = (n: JSONContent | undefined) => {
-    if (!n) return
-    if (n.type && MEDIA_NODES.has(n.type) && typeof n.attrs?.mediaId === 'string') {
-      out.set(n.attrs.mediaId, (n.attrs.name as string) || 'file')
-    }
-    n.content?.forEach(walk)
+  for (const p of Object.values(pages)) {
+    for (const [id, name] of pageMediaRefs(p)) out.set(id, name)
   }
-  for (const p of Object.values(pages)) walk(p.content ?? undefined)
   const mdRef = /\]\(media\/([0-9a-f]{8})__([^)]+)\)/g
   for (const md of cardMarkdown) {
     for (const m of md.matchAll(mdRef)) out.set(m[1], m[2])
   }
   return out
+}
+
+/**
+ * Per-page markdown cache. A sync pass used to re-serialize EVERY page's doc
+ * to markdown even though at most a handful changed — O(vault) main-thread
+ * work 1.5s after each edit and once a minute forever. Keyed by page object
+ * identity (pages are replaced immutably on edit). The one cross-page input
+ * is titles — wikilinks and block refs resolve them — so the cache drops
+ * whole when any id or title changes; that is the rare rename case, and the
+ * common content edit re-serializes exactly one page.
+ */
+let mdCacheFp = ''
+let mdCache = new WeakMap<Page, string>()
+
+function pageMarkdownCached(page: Page, titleOf: (id: string) => string | null): string {
+  let md = mdCache.get(page)
+  if (md === undefined) {
+    md = pageToMarkdown(page, titleOf)
+    mdCache.set(page, md)
+  }
+  return md
+}
+
+function refreshMdCacheEpoch(pages: Pages) {
+  let fp = ''
+  for (const p of Object.values(pages)) fp += p.id + ':' + p.title + '\n'
+  if (fp !== mdCacheFp) {
+    mdCacheFp = fp
+    mdCache = new WeakMap()
+  }
 }
 
 async function pruneEmptyDirs(fs: FolderFS, path: string[]): Promise<void> {
@@ -233,6 +282,7 @@ async function doRunSync() {
     const srs = useSrsStore.getState()
     const pages = pagesState.pages
     const titleOf = (id: string) => (pages[id] ? pages[id].title || 'Untitled' : null)
+    refreshMdCacheEpoch(pages)
     const paths = computePaths(pages)
 
     // Card state: every device owns `.arete/srs/<id>.json` and we read them
@@ -258,16 +308,24 @@ async function doRunSync() {
     // runs a pass of its own once it has loaded the new folder.
     if (vaultEpoch !== epoch) return
     const remoteSets: CardSet[] = [decodeCardsFile(diskCardsText) ?? EMPTY_CARD_SET, ...deviceFiles]
-    const cardMerge = mergeManyCardSets({ cards: srs.cards, graveyard: srs.graveyard }, remoteSets)
+    const cardMerge = mergeManyCardSets(
+      { cards: srs.cards, threads: srs.threads, snippets: srs.snippets, graveyard: srs.graveyard },
+      remoteSets,
+    )
     const logMerge = mergeManyLogs(srs.logs, [
       decodeLogsFile(diskLogsText),
       ...deviceFiles.map(d => d.logs),
     ])
-    if (cardMerge.changedVsLocal || logMerge.changedVsLocal) {
+    const muteMerge = mergeDeckMutes(srs.deckMuteLog, deviceFiles.map(d => d.deckMutes))
+    if (cardMerge.changedVsLocal || logMerge.changedVsLocal || muteMerge.changedVsLocal) {
       useSrsStore.setState({
         cards: cardMerge.cards,
+        threads: cardMerge.threads,
+        snippets: cardMerge.snippets,
         graveyard: cardMerge.graveyard,
         logs: logMerge.logs,
+        deckMuteLog: muteMerge.deckMutes,
+        mutedDecks: mutedFromLog(muteMerge.deckMutes),
       })
     }
     useVault.setState({
@@ -282,10 +340,15 @@ async function doRunSync() {
     cache.set('.arete/logs.json', diskLogsText ?? '')
     // Our device file rewrites only when its DATA changed — writtenAt is a
     // change stamp, not a sync heartbeat, so idle syncs cost no iCloud churn.
-    const coreOf = (s: { cards: unknown; graveyard: unknown; logs: unknown }) =>
-      JSON.stringify([s.cards, s.graveyard, s.logs])
+    const coreOf = (s: { cards: unknown; graveyard: unknown; logs: unknown; deckMutes: unknown }) =>
+      JSON.stringify([s.cards, s.graveyard, s.logs, s.deckMutes])
     const ownOnDisk = deviceFiles.find(d => d.device === me)
-    const core = coreOf({ cards: cardMerge.cards, graveyard: cardMerge.graveyard, logs: logMerge.logs })
+    const core = coreOf({
+      cards: cardMerge.cards,
+      graveyard: cardMerge.graveyard,
+      logs: logMerge.logs,
+      deckMutes: muteMerge.deckMutes,
+    })
     const ownText =
       ownOnDisk && ownDiskText && coreOf(ownOnDisk) === core
         ? ownDiskText
@@ -294,15 +357,21 @@ async function doRunSync() {
             kind: 'Mac',
             writtenAt: Date.now(),
             cards: cardMerge.cards,
+            threads: cardMerge.threads,
+            snippets: cardMerge.snippets,
             graveyard: cardMerge.graveyard,
             logs: logMerge.logs,
+            deckMutes: muteMerge.deckMutes,
           })
     cache.set(`.arete/srs/${me}.json`, ownDiskText ?? '')
 
     const desired = new Map<string, { segs: string[]; contents: string }>()
     const put = (segs: string[], contents: string) => desired.set(segs.join('/'), { segs, contents })
     for (const [id, segments] of paths) {
-      put([...segments.slice(0, -1), segments[segments.length - 1] + '.md'], pageToMarkdown(pages[id], titleOf))
+      put(
+        [...segments.slice(0, -1), segments[segments.length - 1] + '.md'],
+        pageMarkdownCached(pages[id], titleOf),
+      )
     }
     put(['.arete', 'srs', `${me}.json`], ownText)
     // Legacy mirror of the merged whole — keeps older builds and external
@@ -348,14 +417,18 @@ async function doRunSync() {
         }
       }
     }
+    let removedAny = false
     for (const key of [...cache.keys()]) {
       if (!desired.has(key)) {
         await fs.remove(key.split('/'))
         cache.delete(key)
         noteWrite(key)
+        removedAny = true
       }
     }
-    await pruneEmptyDirs(fs, [])
+    // Only a deletion can leave a directory empty — and the prune walks (and
+    // double-lists) every folder in the vault, so idle passes skip it.
+    if (removedAny) await pruneEmptyDirs(fs, [])
     // A long write pass can outlive the folder it was written for; the status
     // line belongs to whatever vault is open now.
     if (vaultEpoch === epoch) {
@@ -371,9 +444,50 @@ async function doRunSync() {
 function subscribeStores() {
   if (subscribed) return
   subscribed = true
-  useStore.subscribe(scheduleVaultSync)
-  useSrsStore.subscribe(scheduleVaultSync)
+  // Only state that actually reaches the folder arms a sync pass. zustand
+  // fires subscribers on EVERY set — opening a modal, hovering a table row,
+  // toggling the sidebar — and each pass serializes the whole vault; gating
+  // on the content-bearing slices drops all of that on the floor.
+  useStore.subscribe((s, prev) => {
+    if (
+      s.pages !== prev.pages ||
+      s.favorites !== prev.favorites ||
+      s.theme !== prev.theme ||
+      s.tagRegistry !== prev.tagRegistry
+    ) {
+      scheduleVaultSync()
+    }
+  })
+  useSrsStore.subscribe((s, prev) => {
+    if (
+      s.cards !== prev.cards ||
+      s.threads !== prev.threads ||
+      s.snippets !== prev.snippets ||
+      s.graveyard !== prev.graveyard ||
+      s.logs !== prev.logs ||
+      s.deckMuteLog !== prev.deckMuteLog
+    ) {
+      scheduleVaultSync()
+    }
+  })
   subscribeHistory(scheduleVaultSync)
+  // A change made seconds before quitting must not die with the debounce —
+  // deactivate-a-card-then-⌘Q was exactly that. When the window hides (which
+  // quitting does), a pending sync runs NOW instead of in 1.5s.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushVaultSync()
+  })
+}
+
+/** Run any debounced sync NOW. The editor's own window-hide flush calls this
+ * after pushing its content into the store, so a save landed a breath before
+ * quitting still reaches the folder. */
+export function flushVaultSync() {
+  if (syncTimer) {
+    window.clearTimeout(syncTimer)
+    syncTimer = null
+    void runSync()
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -394,13 +508,39 @@ async function doRefresh(): Promise<number> {
   const epoch = vaultEpoch
   const cache = fileCache
   if (!fs || hydrating) return 0
+  // Blobs an external tool dropped into media/ have to be pulled in here too,
+  // not just at launch. An assistant writing a figure usually writes the page
+  // that references it in the same breath, so both land in one scan — and an
+  // image node whose blob is missing renders as a broken placeholder that no
+  // amount of editing clears. Cached paths are skipped, so the common no-op
+  // pass costs one directory listing. Its own try: a media failure must not
+  // cost us the page ingest below.
+  let mediaAdded = 0
   try {
-    const { pages: parsed, raw } = await parseVaultTree(fs)
+    await importVaultMedia(
+      fs,
+      (filename, id) => {
+        cache.set('media/' + filename, MEDIA_SENTINEL + id)
+        mediaAdded++
+      },
+      filename => cache.has('media/' + filename),
+    )
+  } catch {
+    /* best-effort, exactly as the page scan below is */
+  }
+  try {
+    const raw = await collectRawFiles(fs, f => cache.has(f.path.join('/')))
     // Scanning the tree straddled a folder swap. These are the previous vault's
     // pages, and the cache they would be diffed against belongs to the new
     // folder — merging them in would move that whole workspace across on the
     // next write. Drop the scan; the new folder gets its own.
     if (vaultEpoch !== epoch) return 0
+    // This runs on every window focus and watcher event, and nearly always
+    // finds nothing. Comparing bodies is cheap; parsing every page of the vault
+    // to discover that is not.
+    const differs = (f: RawFile) => !f.csv && f.path.length && cache.get(f.path.join('/')) !== f.body
+    if (!mediaAdded && !raw.some(differs)) return 0
+    const parsed = parseRawFiles(raw)
     const store = useStore.getState()
     const changed: Record<string, Page> = {}
     for (const file of raw) {
@@ -428,10 +568,14 @@ async function doRefresh(): Promise<number> {
       }
     }
     const ids = Object.keys(changed)
-    if (ids.length) {
+    if (ids.length || mediaAdded) {
       useStore.setState(s => {
         const openId = s.peekPageId && changed[s.peekPageId] ? s.peekPageId : s.activePageId
-        const bump = openId ? Boolean(changed[openId]) : false
+        // New blobs remount too. useMediaURL resolves once per mount, so a
+        // node that rendered before its file existed holds the broken
+        // placeholder forever otherwise — the arriving bytes alone change
+        // nothing the editor can see.
+        const bump = mediaAdded > 0 || (openId ? Boolean(changed[openId]) : false)
         return {
           pages: { ...s.pages, ...changed },
           // Remount any open editor on the changed page — TipTap holds its own
@@ -545,11 +689,23 @@ function stripNotionName(name: string): string {
 /** Rewrite relative markdown-file links (Notion's link style) into wikilinks. */
 function normalizeMd(md: string): string {
   return md
-    .replace(/\[([^\]]+)\]\(([^)]+\.md)\)/g, (_m, _text: string, target: string) => {
-      const base = decodeURIComponent(target.split('/').pop()!.replace(/\.md$/, ''))
-      return `[[${stripNotionName(base)}]]`
+    .replace(/\[([^\]]+)\]\(([^)]+\.md)\)/g, (match, _text: string, target: string) => {
+      // A real URL that happens to end in .md is a link, not a sibling file.
+      if (/^[a-z][a-z0-9+.-]*:/i.test(target)) return match
+      const name = target.split('/').pop()!.replace(/\.md$/, '')
+      return `[[${stripNotionName(decodeLoose(name))}]]`
     })
     .replace(/\[([^\]]+)\]\(([^)]+\.csv)\)/g, (_m, text: string) => `[[${stripNotionName(text)}]]`)
+}
+
+/** decodeURIComponent throws on a stray `%` — and `[x](100%.md)` in one file
+ * must not abort loading the whole vault. */
+function decodeLoose(s: string): string {
+  try {
+    return decodeURIComponent(s)
+  } catch {
+    return s
+  }
 }
 
 function csvToDoc(csv: string): JSONContent {
@@ -616,9 +772,23 @@ async function collectVaultFiles(
   let idx = 0
   const idsByRawBase = new Map<string, string>()
   const titlesTaken = new Set<string>()
-  for (const file of mdFiles) {
+  const unreadable = new Set<string>()
+  // One awaited IPC round-trip per file made big vaults load serially — read
+  // the directory's files in parallel, then fold them in original order.
+  const mdBodies = await Promise.all(mdFiles.map(f => fs.read([...dir, f.name])))
+  for (let i = 0; i < mdFiles.length; i++) {
+    const file = mdFiles[i]
     const base = file.name.slice(0, -3)
-    const raw = (await fs.read([...dir, file.name])) ?? ''
+    const raw = mdBodies[i]
+    // Unreadable is not empty: invalid UTF-8, an iCloud file still arriving, a
+    // symlink out of scope. Parsed as a blank page it would be seeded into the
+    // sync cache and the first pass would write that blank over the real file.
+    // Skipped, it stays out of the store and out of the cache, so no pass ever
+    // touches it, and the next scan picks it up once it reads.
+    if (raw === null) {
+      unreadable.add(base)
+      continue
+    }
     const meta: Record<string, string> = {}
     const lines = raw.split('\n')
     if (lines[0] === '---') {
@@ -627,7 +797,10 @@ async function collectVaultFiles(
         if (m) meta[m[1]] = m[2]
       }
     }
-    const id = meta['arete-id'] || crypto.randomUUID()
+    // Ids become object keys and hand-editable frontmatter can say anything.
+    const claimed = meta['arete-id']
+    const id =
+      claimed && claimed.length <= 512 && !isUnsafeKey(claimed) ? claimed : crypto.randomUUID()
     const title = stripNotionName(base)
     idsByRawBase.set(base, id)
     titlesTaken.add(title.toLowerCase())
@@ -663,6 +836,9 @@ async function collectVaultFiles(
   }
 
   for (const sub of dirs) {
+    // Its page file is unreadable, so a page synthesized for this folder would
+    // claim that very filename. Leave the subtree for a scan that can read it.
+    if (unreadable.has(sub.name)) continue
     let owner = idsByRawBase.get(sub.name)
     if (!owner) {
       // Notion folders pair with a hashed page file of the same stripped name.
@@ -688,14 +864,68 @@ async function collectVaultFiles(
   }
 }
 
+/**
+ * Two files claiming one id (a note duplicated in Finder keeps the original's
+ * frontmatter) would collapse into one page, and the sync pass would then
+ * delete whichever file no longer has a page. Each gets its own identity
+ * instead. `isKnown` picks the survivor: during a live scan the file we
+ * already track keeps the id, or a fresh copy would replace its original.
+ */
+function uniquifyIds(raw: RawFile[], isKnown: (file: RawFile) => boolean) {
+  const seen = new Set<string>()
+  for (const file of [...raw.filter(isKnown), ...raw.filter(f => !isKnown(f))]) {
+    if (!seen.has(file.id)) {
+      seen.add(file.id)
+      continue
+    }
+    const oldId = file.id
+    file.id = crypto.randomUUID()
+    seen.add(file.id)
+    // Its folder of subpages follows it; the original's stay with the original.
+    const dir = [...file.path.slice(0, -1), file.path[file.path.length - 1].replace(/\.md$/, '')]
+    for (const kid of raw) {
+      if (
+        kid.parentId === oldId &&
+        kid.path.length === dir.length + 1 &&
+        dir.every((seg, i) => kid.path[i] === seg)
+      ) {
+        kid.parentId = file.id
+      }
+    }
+  }
+}
+
+async function collectRawFiles(
+  fs: FolderFS,
+  isKnown: (file: RawFile) => boolean = () => false,
+): Promise<RawFile[]> {
+  const raw: RawFile[] = []
+  await collectVaultFiles(fs, [], null, raw)
+  uniquifyIds(raw, isKnown)
+  return raw
+}
+
+/** The minimum a database needs for the views not to throw: the rest of the
+ * shape is read defensively, but these two are indexed straight into. */
+function isDatabaseDef(db: DatabaseDef | undefined): db is DatabaseDef {
+  return (
+    !!db &&
+    Array.isArray(db.fields) &&
+    Array.isArray(db.views) &&
+    db.views.every(v => !!v && typeof v === 'object')
+  )
+}
+
 /** Read and parse every page in a vault folder — shared by the desktop app
  * (full load) and the iPhone app (read-only pages for deck names and refs). */
 export async function parseVaultTree(
   fs: FolderFS,
 ): Promise<{ pages: Record<string, Page>; raw: RawFile[] }> {
-  const raw: RawFile[] = []
-  await collectVaultFiles(fs, [], null, raw)
+  const raw = await collectRawFiles(fs)
+  return { pages: parseRawFiles(raw), raw }
+}
 
+function parseRawFiles(raw: RawFile[]): Record<string, Page> {
   const titleToId = new Map<string, string>()
   for (const file of raw) {
     const key = stripNotionName(file.title).toLowerCase()
@@ -706,7 +936,7 @@ export async function parseVaultTree(
   const parseJson = <T,>(text: string | undefined): T | undefined => {
     if (!text) return undefined
     try {
-      return JSON.parse(text) as T
+      return parseUntrustedJson<T>(text)
     } catch {
       return undefined
     }
@@ -718,8 +948,10 @@ export async function parseVaultTree(
       ? { meta: {} as Record<string, string>, content: csvToDoc(file.body) }
       : markdownToDoc(normalizeMd(file.body), resolve)
     const meta = { ...parsed.meta, ...file.meta }
-    const db = parseJson<DatabaseDef>(meta['arete-db'])
-    const props = parseJson<Record<string, CellValue>>(meta['arete-props'])
+    const parsedDb = parseJson<DatabaseDef>(meta['arete-db'])
+    const db = isDatabaseDef(parsedDb) ? parsedDb : undefined
+    const parsedProps = parseJson<Record<string, CellValue>>(meta['arete-props'])
+    const props = parsedProps && typeof parsedProps === 'object' ? parsedProps : undefined
     pages[file.id] = {
       id: file.id,
       // "Untitled 2.md" etc. are dedup names for blank titles, not titles.
@@ -736,7 +968,37 @@ export async function parseVaultTree(
       updatedAt: meta.updated ? Date.parse(meta.updated) || Date.now() : Date.now(),
     }
   }
-  return { pages, raw }
+  // Which pages are databases is only known once every file is parsed, so
+  // the link → databaseBlock retyping is a pass over the finished map.
+  for (const page of Object.values(pages)) {
+    if (page.content) page.content = retypeDatabaseLinks(page.content, pages)
+  }
+  return pages
+}
+
+/**
+ * A wiki link whose target page is a database is an inline database, not a
+ * subpage card: the markdown writes both the same way (`![[Title]]`), and
+ * the parser cannot know which it has until the target's own frontmatter has
+ * been read. Owner semantics carry over unchanged. Nodes that need no change
+ * are returned as-is, so an untouched doc keeps its identity.
+ */
+function retypeDatabaseLinks(node: JSONContent, pages: Record<string, Page>): JSONContent {
+  let out = node
+  if (node.type === 'pageLink') {
+    const target = typeof node.attrs?.pageId === 'string' ? pages[node.attrs.pageId] : undefined
+    if (target?.db) out = { ...node, type: 'databaseBlock' }
+  }
+  if (node.content) {
+    let changed = false
+    const kids = node.content.map(c => {
+      const next = retypeDatabaseLinks(c, pages)
+      if (next !== c) changed = true
+      return next
+    })
+    if (changed) out = { ...out, content: kids }
+  }
+  return out
 }
 
 /** Pull `media/` blobs into IndexedDB. Files without our id prefix are left
@@ -746,11 +1008,21 @@ export async function importVaultMedia(
   onImported?: (filename: string, id: string) => void,
   skip?: (filename: string, id: string) => boolean,
 ): Promise<void> {
-  for (const entry of await fs.list(['media'])) {
+  const entries = await fs.list(['media'])
+  // Blobs are immutable per id: one already in IndexedDB never needs its file
+  // read again. One bulk key listing beats a hasMedia round-trip per file —
+  // without either, every launch read the whole media/ folder into memory
+  // just for importMedia to discard the bytes.
+  const known = entries.length ? await listMediaIds().catch(() => new Set<string>()) : new Set<string>()
+  for (const entry of entries) {
     if (entry.dir) continue
     const parsed = parseMediaFilename(entry.name)
     if (!parsed) continue
     if (skip?.(entry.name, parsed.id)) continue
+    if (known.has(parsed.id)) {
+      onImported?.(entry.name, parsed.id)
+      continue
+    }
     const bytes = await fs.readBinary(['media', entry.name])
     if (bytes) {
       await importMedia(parsed.id, parsed.name, bytes)
@@ -787,7 +1059,7 @@ async function loadVault(fs: FolderFS, srsMode: 'merge' | 'replace' = 'replace')
       const text = await fs.read(['.arete', name])
       if (!text) return null
       try {
-        return JSON.parse(text) as T
+        return parseUntrustedJson<T>(text)
       } catch {
         return null
       }
@@ -813,7 +1085,7 @@ async function loadVault(fs: FolderFS, srsMode: 'merge' | 'replace' = 'replace')
     const firstRoot = childrenOf(pages, null)[0]?.id ?? null
     useStore.setState({
       pages,
-      favorites: (meta?.favorites ?? []).filter(id => pages[id]),
+      favorites: Array.isArray(meta?.favorites) ? meta.favorites.filter(id => pages[id]) : [],
       tagRegistry: Array.isArray(meta?.tags) ? meta.tags : [],
       activePageId: firstRoot,
       expanded: {},
@@ -824,20 +1096,42 @@ async function loadVault(fs: FolderFS, srsMode: 'merge' | 'replace' = 'replace')
     })
     useStore.getState().ensureTabs()
     const remoteLogSets = [diskLogs, ...deviceSets.map(d => d.logs)]
+    const remoteMutes = deviceSets.map(d => d.deckMutes)
     if (srsMode === 'merge') {
       // Boot on the remembered vault: reviews done elsewhere (iPhone) live on
       // disk, edits from the final seconds of the last session live locally —
       // keep the freshest of each.
       const s = useSrsStore.getState()
-      const cm = mergeManyCardSets({ cards: s.cards, graveyard: s.graveyard }, [diskSet, ...deviceSets])
+      const cm = mergeManyCardSets(
+        { cards: s.cards, threads: s.threads, snippets: s.snippets, graveyard: s.graveyard },
+        [diskSet, ...deviceSets],
+      )
       const lm = mergeManyLogs(s.logs, remoteLogSets)
-      useSrsStore.setState({ cards: cm.cards, graveyard: cm.graveyard, logs: lm.logs })
+      const mm = mergeDeckMutes(s.deckMuteLog, remoteMutes)
+      useSrsStore.setState({
+        cards: cm.cards,
+        threads: cm.threads,
+        snippets: cm.snippets,
+        graveyard: cm.graveyard,
+        logs: lm.logs,
+        deckMuteLog: mm.deckMutes,
+        mutedDecks: mutedFromLog(mm.deckMutes),
+      })
     } else {
       // Switching vaults: adopt this folder's total state — legacy file plus
       // every device file, merged — with no carry-over from the previous one.
       const cm = mergeManyCardSets(EMPTY_CARD_SET, [diskSet, ...deviceSets])
       const lm = mergeManyLogs([], remoteLogSets)
-      useSrsStore.setState({ cards: cm.cards, graveyard: cm.graveyard, logs: lm.logs })
+      const mm = mergeDeckMutes({}, remoteMutes)
+      useSrsStore.setState({
+        cards: cm.cards,
+        threads: cm.threads,
+        snippets: cm.snippets,
+        graveyard: cm.graveyard,
+        logs: lm.logs,
+        deckMuteLog: mm.deckMutes,
+        mutedDecks: mutedFromLog(mm.deckMutes),
+      })
     }
     return true
   } finally {
@@ -880,7 +1174,15 @@ function seedFreshWorkspace() {
     view: 'page',
     flash: null,
   })
-  useSrsStore.setState({ cards: {}, logs: [], graveyard: {} })
+  useSrsStore.setState({
+    cards: {},
+    threads: {},
+    snippets: {},
+    logs: [],
+    graveyard: {},
+    deckMuteLog: {},
+    mutedDecks: {},
+  })
   useStore.getState().ensureTabs()
   useStore.getState().createPage({})
 }
@@ -943,10 +1245,10 @@ export async function initVault() {
 
 /** Web only: permission re-grant needs a user gesture (Reconnect button). */
 export async function reconnectVault(): Promise<boolean> {
-  const fs = await requestVaultPermission()
-  if (!fs) return false
-  await attach(fs)
-  await loadVault(fs, 'merge')
+  const granted = await requestVaultPermission()
+  if (!granted) return false
+  await attach(granted.fs, granted.tauriPath)
+  await loadVault(granted.fs, 'merge')
   await runSync()
   return true
 }

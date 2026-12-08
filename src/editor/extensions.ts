@@ -23,15 +23,18 @@ import { DatabaseBlock } from './nodes/DatabaseBlock'
 import { HtmlBlock, ImageBlock, MediaPaste } from './nodes/Media'
 import { AudioBlock } from './nodes/Audio'
 import { ProgressBlock } from './nodes/Progress'
+import { Planner, PlannerEvent, PlannerKeys } from './nodes/Planner'
 import { BlockSelect } from './BlockSelect'
 import { BlockFlash } from './BlockFlash'
 import { BlockTags } from './BlockTags'
+import { ClipboardMarkdown } from './ClipboardMarkdown'
 import { FindHighlight } from './FindHighlight'
 import { PageLink } from './nodes/PageLink'
 import { BlockRef } from './nodes/BlockRef'
 import { GroupRef } from './nodes/GroupRef'
 import { PageMention } from './nodes/PageMention'
 import { MathBlock, MathInline } from './nodes/Math'
+import { Priority } from './nodes/Priority'
 import { CardRefMark } from './marks/CardRef'
 import { TrailingNode } from './TrailingNode'
 import { CARD_SLASH_EXCLUDE, filterSlashItems, SlashCommand, type SlashItem } from './SlashCommand'
@@ -188,6 +191,8 @@ export function buildCardExtensions(
     ProgressBlock,
     MathInline,
     MathBlock,
+    Priority,
+    ClipboardMarkdown,
     // Schema-complete so `^[…]` in card markdown parses (rendered as an
     // inert numbered sup — the margin presentation belongs to pages).
     Footnote,
@@ -234,6 +239,8 @@ export function buildExtensions(
         if (parentName === 'blockquote') return 'Quote'
         if (parentName === 'callout') return 'Note'
         if (parentName === 'toggle') return $pos.index() === 0 ? 'Toggle' : ''
+        // A time block is just a caret until you type.
+        if (parentName === 'plannerEvent') return ''
         return 'Write, or press "/" for blocks…'
       },
     }),
@@ -262,6 +269,9 @@ export function buildExtensions(
     AudioBlock,
     MediaPaste,
     ProgressBlock,
+    Planner,
+    PlannerEvent,
+    PlannerKeys,
     PageLink,
     PageMention,
     BlockRef,
@@ -271,6 +281,8 @@ export function buildExtensions(
     FindHighlight,
     MathInline,
     MathBlock,
+    Priority,
+    ClipboardMarkdown,
     Footnote,
     CardRefMark,
     TrailingNode,

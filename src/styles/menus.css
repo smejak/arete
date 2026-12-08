@@ -620,6 +620,11 @@
   color: var(--text-3);
 }
 
+/* The palette is born focused — its cue is a whisper: the glass warms up. */
+.search-input-row:focus-within > svg {
+  color: var(--accent);
+}
+
 .search-input {
   flex: 1;
   font-size: 15.5px;
@@ -725,6 +730,155 @@
   gap: 5px;
 }
 
+/* ------------------------------ arete settings --------------------------- */
+
+.set-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.set-section-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+  padding: 2px 2px 6px;
+}
+
+.set-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.set-row:hover {
+  background: var(--bg-hover);
+}
+
+.set-row input[type='checkbox'] {
+  margin-top: 3px;
+  accent-color: var(--accent);
+}
+
+.set-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.set-row-label {
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.set-row-sub {
+  font-size: 12px;
+  color: var(--text-3);
+  line-height: 1.45;
+}
+
+/* Scope rows sit inside the master toggle's meaning — indent, and dim when
+   the master is off (still editable: configure first, switch on after). */
+.set-group {
+  display: flex;
+  flex-direction: column;
+  margin-left: 18px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+
+.set-group.is-dim {
+  opacity: 0.55;
+}
+
+.set-note {
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.5;
+  padding: 8px 10px 2px;
+}
+
+/* Rows that hold a field rather than a checkbox: label left, value right. */
+.set-row-static {
+  cursor: default;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.set-row-static:hover {
+  background: none;
+}
+
+.set-row-static .set-row-text {
+  flex: 1;
+}
+
+.set-seconds {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.set-seconds input {
+  width: 52px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--bg-pop);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 7px;
+  text-align: right;
+}
+
+.set-seconds input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+}
+
+/* ------------------------------- save pill ------------------------------- */
+/* Manual-save mode wears its state in the corner: quiet when clean, warm
+   when there are unsaved edits, a brief accent flash when ⌘S lands. */
+
+.save-pill {
+  position: fixed;
+  right: 22px;
+  bottom: 18px;
+  z-index: 700;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-3);
+  background: var(--bg-pop);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 5px 12px;
+  box-shadow: var(--shadow-pop);
+  animation: pop-in 0.12s cubic-bezier(0.2, 0.85, 0.3, 1);
+  pointer-events: none;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.save-pill.is-unsaved {
+  color: var(--code-inline);
+  border-color: var(--glow);
+}
+
+.save-pill.is-saved {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
 /* ------------------------------ find in page ----------------------------- */
 
 .find-bar {
@@ -735,16 +889,24 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 5px 5px 5px 12px;
+  padding: 6px 6px 6px 13px;
   background: var(--bg-pop);
   border-radius: 10px;
   box-shadow: var(--shadow-pop);
   animation: pop-in 0.13s cubic-bezier(0.2, 0.85, 0.3, 1);
+  transition: box-shadow 0.12s ease;
+}
+
+/* Focus rings the whole bar, flush with its own shape — search mode is on. */
+.find-bar:focus-within {
+  box-shadow:
+    var(--shadow-pop),
+    0 0 0 1px var(--accent);
 }
 
 .find-input {
-  width: 188px;
-  font-size: 13.5px;
+  width: 248px;
+  font-size: 14px;
   caret-color: var(--accent);
 }
 

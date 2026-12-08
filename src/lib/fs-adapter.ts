@@ -35,6 +35,13 @@ export const folderPickingSupported = (): boolean =>
 
 type DirHandle = FileSystemDirectoryHandle
 
+/** Text reads are strict. The lenient decoders (Blob.text, readTextFile) turn
+ * bytes that aren't UTF-8 into U+FFFD and succeed, and the next sync would then
+ * write that damage over the original file. A read that throws comes back null,
+ * which the vault treats as "leave this file alone". */
+const decodeStrict = (bytes: BufferSource) =>
+  new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+
 function webFS(root: DirHandle): FolderFS & { handle: DirHandle } {
   const getDir = async (segments: string[], create: boolean): Promise<DirHandle | null> => {
     let dir: DirHandle = root
@@ -60,7 +67,7 @@ function webFS(root: DirHandle): FolderFS & { handle: DirHandle } {
       if (!dir) return null
       try {
         const fh = await dir.getFileHandle(name)
-        return await (await fh.getFile()).text()
+        return decodeStrict(await (await fh.getFile()).arrayBuffer())
       } catch {
         return null
       }
@@ -181,9 +188,34 @@ async function idbDelete(key: string) {
 
 const TAURI_PATH_KEY = 'arete-vault-path'
 
+/** Native paths are built by string join, so one `..` or `/` in a segment —
+ * and segments can derive from file content — would walk out of the vault.
+ * The web engine gets this from getFileHandle, which refuses them itself.
+ * Backslash stays legal: on macOS it is an ordinary filename character, and a
+ * file we cannot name is a file the next sync would treat as gone. */
+function assertSafeSegments(path: string[]) {
+  for (const seg of path) {
+    if (!seg || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\0')) {
+      throw new Error('unsafe vault path: ' + JSON.stringify(path))
+    }
+  }
+}
+
+/** The folder dialog, with the flag that makes its grant cover subfolders:
+ * the fs scope only widens to what the user picked, and without `recursive`
+ * that is the top level alone. */
+async function pickTauriFolder(defaultPath?: string): Promise<string | null> {
+  const dialog = await import('@tauri-apps/plugin-dialog')
+  const path = await dialog.open({ directory: true, multiple: false, recursive: true, defaultPath })
+  return typeof path === 'string' ? path : null
+}
+
 async function tauriFS(base: string): Promise<FolderFS> {
   const fs = await import('@tauri-apps/plugin-fs')
-  const join = (path: string[]) => [base, ...path].join('/')
+  const join = (path: string[]) => {
+    assertSafeSegments(path)
+    return [base, ...path].join('/')
+  }
   const name = base.split('/').filter(Boolean).pop() ?? base
 
   const list = async (path: string[]): Promise<{ name: string; dir: boolean }[]> => {
@@ -201,7 +233,7 @@ async function tauriFS(base: string): Promise<FolderFS> {
 
     async read(path) {
       try {
-        return await fs.readTextFile(join(path))
+        return decodeStrict(await fs.readFile(join(path)))
       } catch {
         return null
       }
@@ -257,10 +289,8 @@ async function tauriFS(base: string): Promise<FolderFS> {
 /** Open the platform folder picker. Resolves null when the user cancels. */
 export async function pickFolder(): Promise<FolderFS | null> {
   if (isTauriEnv()) {
-    const dialog = await import('@tauri-apps/plugin-dialog')
-    const path = await dialog.open({ directory: true, multiple: false })
-    if (typeof path !== 'string') return null
-    return tauriFS(path)
+    const path = await pickTauriFolder()
+    return path ? tauriFS(path) : null
   }
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -295,9 +325,22 @@ export type RestoreResult = { fs: FolderFS; tauriPath?: string } | { permission:
 export async function restoreVault(): Promise<RestoreResult> {
   if (isTauriEnv()) {
     const path = localStorage.getItem(TAURI_PATH_KEY)
+    // One-shot, before anything from a vault has rendered: carries a folder
+    // remembered by a build that predates the narrow fs scope over to the
+    // native side. The first launch closes it for good (see lib.rs).
+    const { invoke } = await import('@tauri-apps/api/core')
+    await invoke('adopt_legacy_vault', { path }).catch(() => {})
     if (!path) return null
     const fs = await import('@tauri-apps/plugin-fs')
-    const there = await fs.exists(path).catch(() => false)
+    let there: boolean
+    try {
+      there = await fs.exists(path)
+    } catch {
+      // Not the same as missing: the scope refused, or the volume is away.
+      // Falling through would re-point the app at ~/Documents/Arete and
+      // overwrite the remembered path, so ask instead.
+      return { permission: path.split('/').filter(Boolean).pop() ?? path }
+    }
     if (!there) return null
     return { fs: await tauriFS(path), tauriPath: path }
   }
@@ -310,13 +353,25 @@ export async function restoreVault(): Promise<RestoreResult> {
 }
 
 /** Web only: permission re-grant requires a user gesture. */
-export async function requestVaultPermission(): Promise<FolderFS | null> {
+export async function requestVaultPermission(): Promise<{
+  fs: FolderFS
+  tauriPath?: string
+} | null> {
+  if (isTauriEnv()) {
+    // The dialog is the grant. It opens on the remembered folder, and only
+    // that folder counts: this path merges into the current workspace, which
+    // would be the wrong thing to do with a different one (that is Switch).
+    const remembered = localStorage.getItem(TAURI_PATH_KEY)
+    const path = await pickTauriFolder(remembered ?? undefined)
+    if (!path || path !== remembered) return null
+    return { fs: await tauriFS(path), tauriPath: path }
+  }
   const handle = await idbGet<DirHandle>('handle').catch(() => undefined)
   if (!handle) return null
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const perm = await (handle as any).requestPermission?.({ mode: 'readwrite' })
   if (perm !== 'granted') return null
-  return webFS(handle)
+  return { fs: webFS(handle) }
 }
 
 /** Desktop only: the out-of-the-box vault, ~/Documents/Arete — created so the
@@ -337,10 +392,8 @@ export async function defaultVault(): Promise<{ fs: FolderFS; tauriPath: string 
 /** The absolute path of a picked Tauri folder (needed for persistence). */
 export async function pickFolderWithPath(): Promise<{ fs: FolderFS; tauriPath?: string } | null> {
   if (isTauriEnv()) {
-    const dialog = await import('@tauri-apps/plugin-dialog')
-    const path = await dialog.open({ directory: true, multiple: false })
-    if (typeof path !== 'string') return null
-    return { fs: await tauriFS(path), tauriPath: path }
+    const path = await pickTauriFolder()
+    return path ? { fs: await tauriFS(path), tauriPath: path } : null
   }
   const fs = await pickFolder()
   return fs ? { fs } : null

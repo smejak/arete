@@ -245,6 +245,18 @@
   margin-bottom: 8px;
 }
 
+/* The side panel drags by its header; the modal stays centered. */
+.composer:not(.is-modal) .composer-head {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.composer.is-dragging,
+.composer.is-dragging .composer-head {
+  cursor: grabbing;
+}
+
 .composer-head-btns {
   display: inline-flex;
   gap: 2px;
@@ -445,6 +457,41 @@
   flex-direction: column;
 }
 
+/* Difficult flag in the card form: a full-width toggle row under Schedule. */
+.cf-difficult {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  margin-top: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 10px;
+  text-align: left;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.cf-difficult:hover {
+  border-color: var(--border-strong);
+}
+
+.cf-difficult-sub {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-3);
+}
+
+.cf-difficult.is-on {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
 .cf-label {
   font-size: 10.5px;
   font-weight: 700;
@@ -633,6 +680,50 @@
   cursor: pointer;
 }
 
+/* The Select component's trigger: cf-mini's quiet pill, plus a chevron. */
+.select-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--bg-pop);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 5px 8px 5px 10px;
+  white-space: nowrap;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.select-btn:hover,
+.select-btn.is-open {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.select-btn > svg {
+  flex: none;
+  color: var(--text-3);
+}
+
+.select-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Dropdown entries read at list size, not menu-chrome size. */
+.select-menu {
+  min-width: 168px;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+
+.select-menu .menu-item {
+  font-size: 13.5px;
+  padding: 7px 10px;
+}
+
 .cf-time,
 .cf-date {
   width: auto;
@@ -729,6 +820,39 @@
   text-overflow: ellipsis;
 }
 
+/* Focus / Skip-difficult toggles: quiet siblings of the deck select until on. */
+.review-focus {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+  background: var(--bg-pop);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 5px 10px 5px 8px;
+  white-space: nowrap;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+/* Icon-only variant (Skip difficult): square, same height as the labelled one. */
+.review-focus.is-icon {
+  padding: 5px 7px;
+  align-self: stretch;
+}
+
+.review-focus:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.review-focus.is-on {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
 .review-count {
   font-size: 12px;
   font-weight: 600;
@@ -778,6 +902,37 @@
 .review-deck:hover {
   background: var(--bg-hover);
   color: var(--text);
+}
+
+/* Difficult flag on the review card: quiet until set, then the warm
+   danger tone — the same family as "Again", without its weight. */
+.review-flag {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-3);
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding: 2px 7px 2px 6px;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.review-flag:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.review-flag.is-on {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
+.review-flag + .review-deck {
+  margin-left: 0;
 }
 
 .review-front {
@@ -1034,6 +1189,11 @@
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 6px 10px;
+  transition: border-color 0.12s ease;
+}
+
+.cards-search:focus-within {
+  border-color: var(--accent);
 }
 
 .cards-search input {
@@ -1112,6 +1272,62 @@
 .card-check:checked,
 .card-check:focus-visible {
   opacity: 1;
+}
+
+/* Deck header for the deck selected in the toolbar: name, state, and the
+   whole-deck deactivate toggle. */
+.deck-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  background: var(--bg-pop);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.deck-banner-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.deck-banner-note {
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+
+/* "sitting out of Review" — on card rows, the deck banner, and edit modal. */
+.difficult-chip {
+  flex: none;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+
+.deact-chip {
+  flex: none;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-2);
+  background: var(--bg-active);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+
+.card-row.is-deactivated:not(.is-selected) {
+  opacity: 0.78;
 }
 
 .cards-bulk {

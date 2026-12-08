@@ -33,7 +33,9 @@ const VIEW_META = {
 } as const
 
 function TabChip({ tab, single }: { tab: Tab; single: boolean }) {
-  const pages = useStore(s => s.pages)
+  // Only this tab's page — subscribing to the whole map re-rendered every
+  // chip on every autosave anywhere.
+  const tabPage = useStore(s => (tab.loc.pageId ? s.pages[tab.loc.pageId] ?? null : null))
   const isActive = useStore(s => s.activeTabId === tab.id)
   const activateTab = useStore(s => s.activateTab)
   const closeTab = useStore(s => s.closeTab)
@@ -41,9 +43,8 @@ function TabChip({ tab, single }: { tab: Tab; single: boolean }) {
   let icon: React.ReactNode
   let label: string
   if (tab.loc.view === 'page') {
-    const page = tab.loc.pageId ? pages[tab.loc.pageId] : null
-    icon = <PageIcon icon={page?.icon} size={12} strokeWidth={1.8} />
-    label = page ? page.title || 'Untitled' : 'Untitled'
+    icon = <PageIcon icon={tabPage?.icon} size={12} strokeWidth={1.8} />
+    label = tabPage ? tabPage.title || 'Untitled' : 'Untitled'
   } else {
     const meta = VIEW_META[tab.loc.view]
     const Icon = meta.icon

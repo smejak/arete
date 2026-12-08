@@ -33,6 +33,7 @@ export function FootnoteMargin({ editor }: { editor: Editor }) {
   const commitTimers = useRef(new Map<string, number>())
   const editingRef = useRef<string | null>(null)
   editingRef.current = editing
+  const hadNotesRef = useRef(false)
 
   const recompute = useCallback(() => {
     const view = editor.view
@@ -40,21 +41,34 @@ export function FootnoteMargin({ editor }: { editor: Editor }) {
     const scroller = view.dom.closest('.page-scroll') as HTMLElement | null
     if (!pageEl || !scroller) return
 
+    // The common page has no footnotes at all — get out before any layout
+    // read, or this (wired to every editor update) forces a reflow per
+    // keystroke on every page.
+    const fns = collectFootnotes(view.state.doc)
+    if (fns.length === 0) {
+      pageEl.classList.remove('fn-lean')
+      if (hadNotesRef.current) {
+        hadNotesRef.current = false
+        setNotes([])
+      }
+      return
+    }
+    hadNotesRef.current = true
+
     // Three layouts, best available: notes beside the centered page (as long
     // as the margin fits a usable note — the page stays centered); the page
     // leaning left (and narrowing a touch) when it truly doesn't; or — only
     // when even that fails (peek, tiny windows) — a popover.
     const GAP = 26
-    const hasNotes = collectFootnotes(view.state.doc).length > 0
     const centeredRoom = (scroller.clientWidth - pageEl.offsetWidth) / 2 - GAP
-    const lean = hasNotes && centeredRoom < 100
+    const lean = centeredRoom < 100
     pageEl.classList.toggle('fn-lean', lean)
     const pageRect = pageEl.getBoundingClientRect() // post-lean geometry
     const room = scroller.getBoundingClientRect().right - pageRect.right - GAP - 8
     setNarrow(room < 90)
     setNoteWidth(Math.max(90, Math.min(210, room)))
     const list: Note[] = []
-    for (const fn of collectFootnotes(view.state.doc)) {
+    for (const fn of fns) {
       const dom = view.nodeDOM(fn.pos)
       if (!(dom instanceof HTMLElement) || dom.offsetParent === null) continue // hidden (collapsed toggle)
       let block: HTMLElement = dom
@@ -91,6 +105,11 @@ export function FootnoteMargin({ editor }: { editor: Editor }) {
     const onTransaction = ({ transaction }: { transaction: { getMeta: (k: string) => unknown } }) => {
       const id = transaction.getMeta('footnoteCreated') as string | undefined
       if (id) {
+        // The debounced update recompute would leave ~120ms with no note (and
+        // no textarea) for the footnote just inserted — keystrokes would land
+        // in the page body and then lose focus mid-word. Recompute NOW.
+        window.clearTimeout(updateTimer)
+        recompute()
         setEditing(id)
         // In narrow mode the popover needs its anchor — the freshly inserted ref.
         requestAnimationFrame(() => {
@@ -99,28 +118,45 @@ export function FootnoteMargin({ editor }: { editor: Editor }) {
         })
       }
     }
-    editor.on('update', recompute)
+    // Debounced: recompute measures every footnote's block — running it
+    // synchronously inside every ProseMirror update put a forced reflow on
+    // the keystroke path of any page WITH footnotes. Notes re-anchor a beat
+    // after layout settles, which is invisible.
+    let updateTimer = 0
+    const onUpdate = () => {
+      window.clearTimeout(updateTimer)
+      updateTimer = window.setTimeout(recompute, 120)
+    }
+    editor.on('update', onUpdate)
     editor.on('transaction', onTransaction)
     window.addEventListener('resize', recompute)
-    const ro = new ResizeObserver(recompute)
-    ro.observe(editor.view.dom)
+    // The editor body resizes on any keystroke that wraps a line — that
+    // observer goes through the debounce too, or it re-runs the full measure
+    // per keystroke and defeats the update debounce above.
+    const roDebounced = new ResizeObserver(onUpdate)
+    roDebounced.observe(editor.view.dom)
     // The editor column often keeps its capped width when the sidebar
-    // toggles — the scroller is what actually resizes, so watch it too
-    // (fires throughout the sidebar animation, settling the layout live).
+    // toggles — the scroller is what actually resizes, so watch it too. This
+    // one stays UNdebounced: it fires throughout the sidebar animation and
+    // the notes should track it live, and it only resizes on layout changes,
+    // never on typing.
     // TipTap re-parents view.dom after mount, so resolve the scroller with
     // retries instead of once (a detached dom has no .page-scroll ancestor).
+    const roLive = new ResizeObserver(recompute)
     let tries = 0
     const hookScroller = () => {
       const scroller = editor.view.dom.closest('.page-scroll')
-      if (scroller) ro.observe(scroller)
+      if (scroller) roLive.observe(scroller)
       else if (tries++ < 10) requestAnimationFrame(hookScroller)
     }
     hookScroller()
     return () => {
-      editor.off('update', recompute)
+      window.clearTimeout(updateTimer)
+      editor.off('update', onUpdate)
       editor.off('transaction', onTransaction)
       window.removeEventListener('resize', recompute)
-      ro.disconnect()
+      roDebounced.disconnect()
+      roLive.disconnect()
       if (!editor.isDestroyed) editor.view.dom.closest('.page')?.classList.remove('fn-lean')
     }
   }, [editor, recompute])

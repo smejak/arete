@@ -1,5 +1,6 @@
 import {
   createContext,
+  memo,
   useContext,
   useMemo,
   useState,
@@ -18,7 +19,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useStore } from '../store/store'
-import { childrenOf, descendantsOf, inSubtree } from '../lib/tree'
+import { childIdsOf, descendantsOf, inSubtree } from '../lib/tree'
 import { cx } from '../lib/util'
 import { PageIcon } from '../lib/icon'
 import type { Anchor } from '../lib/position'
@@ -147,7 +148,10 @@ export function RootDropZone() {
   return <div className={cx('tree-tail', active && 'is-drop')} data-tree-root="true" />
 }
 
-function TreeItem({
+/** Memoized, and subscribed narrowly: to its OWN page and its child-id list
+ * (stable identity via childIdsOf), never the whole pages map — a row used to
+ * re-render, re-filter and re-sort every page on every autosave anywhere. */
+const TreeItem = memo(function TreeItem({
   id,
   section,
   depth,
@@ -158,8 +162,8 @@ function TreeItem({
   depth: number
   draggable: boolean
 }) {
-  const pages = useStore(s => s.pages)
-  const page = pages[id]
+  const page = useStore(s => s.pages[id])
+  const kidIds = useStore(s => (s.pages[id] ? childIdsOf(s.pages, id) : undefined))
   const isActive = useStore(s => s.activePageId) === id
   const expandKey = section + ':' + id
   const expanded = useStore(s => !!s.expanded[expandKey])
@@ -170,8 +174,8 @@ function TreeItem({
   const dnd = useContext(DndCtx)
   const [menuAt, setMenuAt] = useState<Anchor | null>(null)
 
-  const kids = useMemo(() => (page ? childrenOf(pages, id) : []), [pages, id, page])
   if (!page) return null
+  const kids = kidIds ?? []
 
   const dropZone = draggable && dnd?.dragId && dnd.over?.key === id ? dnd.over.zone : null
 
@@ -255,12 +259,7 @@ function TreeItem({
 
       {expanded &&
         (kids.length > 0 ? (
-          <PageTree
-            ids={kids.map(k => k.id)}
-            section={section}
-            depth={depth + 1}
-            draggable={draggable}
-          />
+          <PageTree ids={kids} section={section} depth={depth + 1} draggable={draggable} />
         ) : (
           <div className="tree-empty" style={{ paddingLeft: 10 + (depth + 1) * 14 + 24 }}>
             No pages inside
@@ -268,7 +267,7 @@ function TreeItem({
         ))}
     </>
   )
-}
+})
 
 function TreeItemMenu({
   id,

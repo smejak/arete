@@ -8,6 +8,7 @@ import {
   Plus,
   Rewind,
   RotateCcw,
+  Save,
   ShieldCheck,
   Sparkles,
   X,
@@ -33,6 +34,7 @@ const CAUSE_META: Record<PageCause, { icon: typeof Keyboard; label: string }> = 
   card: { icon: Sparkles, label: 'card activity' },
   interval: { icon: Clock3, label: 'timed save' },
   switch: { icon: ArrowRightLeft, label: 'left page' },
+  manual: { icon: Save, label: 'saved by hand' },
   restore: { icon: RotateCcw, label: 'restored' },
   'pre-restore': { icon: ShieldCheck, label: 'before restore' },
 }

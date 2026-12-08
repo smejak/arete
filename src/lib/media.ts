@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import type { JSONContent } from '@tiptap/core'
 import { sanitizeFilename } from './markdown'
 
 /**
@@ -18,13 +19,24 @@ export interface MediaRecord {
 const DB_NAME = 'arete-media'
 const STORE = 'files'
 
+// One connection for the process — every call used to run indexedDB.open()
+// from scratch, which serialized a fresh open/close cycle per image render
+// and per file on the launch import.
+let dbPromise: Promise<IDBDatabase> | null = null
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1)
-    req.onupgradeneeded = () => req.result.createObjectStore(STORE, { keyPath: 'id' })
-    req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error)
-  })
+  if (!dbPromise) {
+    dbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, 1)
+      req.onupgradeneeded = () => req.result.createObjectStore(STORE, { keyPath: 'id' })
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => {
+        dbPromise = null // let a later call retry
+        reject(req.error)
+      }
+    })
+  }
+  return dbPromise
 }
 
 function tx<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
@@ -70,6 +82,26 @@ export function mimeFromName(name: string): string {
 
 export const isHtmlName = (name: string) => /\.html?$/i.test(name)
 
+/** Every block type that carries a mediaId. The single source of truth — the
+ * vault mirror and the HTML export both walk with this; a new media block
+ * added here reaches both, instead of leaking blobs in one and dropping them
+ * from the other. */
+export const MEDIA_BLOCK_NODES = new Set(['imageBlock', 'htmlBlock', 'audioBlock'])
+
+/** [mediaId, display name] for every media block in a doc, in order. */
+export function collectMediaRefs(doc: JSONContent | null | undefined): [string, string][] {
+  const refs: [string, string][] = []
+  const walk = (n: JSONContent | undefined) => {
+    if (!n) return
+    if (n.type && MEDIA_BLOCK_NODES.has(n.type) && typeof n.attrs?.mediaId === 'string') {
+      refs.push([n.attrs.mediaId, (n.attrs.name as string) || 'file'])
+    }
+    n.content?.forEach(walk)
+  }
+  walk(doc ?? undefined)
+  return refs
+}
+
 export async function saveMedia(blob: Blob, name: string): Promise<MediaRecord> {
   // Blob URLs default to latin-1 without an explicit charset — HTML files
   // must carry utf-8 or their em-dashes turn to mojibake in the iframe.
@@ -86,12 +118,27 @@ export async function saveMedia(blob: Blob, name: string): Promise<MediaRecord> 
 
 /** Import with a KNOWN id (vault load). No-op if already present. */
 export async function importMedia(id: string, name: string, bytes: Uint8Array): Promise<void> {
-  const existing = await getMedia(id)
-  if (existing) return
+  if (await hasMedia(id)) return
   const type = mimeFromName(name)
   await tx('readwrite', s =>
     s.put({ id, name, type, blob: new Blob([bytes as BlobPart], { type }) }),
   )
+}
+
+/** Existence check without deserializing the blob (getKey, not get). */
+export async function hasMedia(id: string): Promise<boolean> {
+  const key = await tx<IDBValidKey | undefined>(
+    'readonly',
+    s => s.getKey(id) as IDBRequest<IDBValidKey | undefined>,
+  )
+  return key !== undefined
+}
+
+/** Every stored media id in one transaction — for bulk existence checks
+ * (launch import), where a per-file hasMedia round-trip adds up. */
+export async function listMediaIds(): Promise<Set<string>> {
+  const keys = await tx<IDBValidKey[]>('readonly', s => s.getAllKeys() as IDBRequest<IDBValidKey[]>)
+  return new Set(keys.filter((k): k is string => typeof k === 'string'))
 }
 
 export async function getMedia(id: string): Promise<MediaRecord | undefined> {

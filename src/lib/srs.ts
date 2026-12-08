@@ -6,9 +6,31 @@ import {
   type Card as FsrsCard,
   type Grade,
 } from 'ts-fsrs'
-import type { FsrsState, SrsCard } from '../store/types'
+import type { CardType, FsrsState, RoutineConfig, TempConfig } from '../store/types'
 
 export { Rating }
+
+/**
+ * The minimum a record needs in order to be scheduled. Every function below
+ * works on this shape rather than on SrsCard directly.
+ */
+export interface Schedulable {
+  fsrs: FsrsState
+  /** Deferred until this moment regardless of what the schedule says. Routine
+   * and temp cadences are computed from their config, so stretching `fsrs.due`
+   * cannot defer them — this can, and it works for all three shapes. */
+  suspendedUntil?: number
+  archived: boolean
+  archivedAt?: number
+  deactivated?: boolean
+  type?: CardType
+  routine?: RoutineConfig
+  temp?: TempConfig
+  createdAt?: number
+  day?: string
+  daySlotsDone?: number
+  lastCorrectAt?: number
+}
 
 const engine = fsrs(generatorParameters({ enable_fuzz: true }))
 
@@ -79,15 +101,17 @@ function atTime(day: Date, hhmm: string): Date {
 // ---------------------------------------------------------------------------
 
 /** Day-progress fields, normalized so stale progress from a previous day reads as zero. */
-function dayProgress(card: SrsCard, now: Date): { done: number; lastCorrectAt: number | null } {
+function dayProgress(card: Schedulable, now: Date): { done: number; lastCorrectAt: number | null } {
   if (card.day !== localDay(now)) return { done: 0, lastCorrectAt: null }
   return { done: card.daySlotsDone ?? 0, lastCorrectAt: card.lastCorrectAt ?? null }
 }
 
 /** Is `day` one of this routine card's scheduled days? */
-function isScheduledDay(card: SrsCard, day: Date): boolean {
+function isScheduledDay(card: Schedulable, day: Date): boolean {
   const cfg = card.routine!
-  const anchor = startOfDay(card.createdAt)
+  // Only reachable for routine records, which always carry createdAt.
+  const born = card.createdAt ?? 0
+  const anchor = startOfDay(born)
   if (cfg.unit === 'day') {
     const diff = daysBetween(anchor, day)
     return diff >= 0 && diff % Math.max(1, cfg.every) === 0
@@ -97,14 +121,14 @@ function isScheduledDay(card: SrsCard, day: Date): boolean {
     return diff >= 0 && diff % 7 === 0 && (diff / 7) % Math.max(1, cfg.every) === 0
   }
   // month: same day-of-month (clamped to the month's length)
-  const a = new Date(card.createdAt)
+  const a = new Date(born)
   const months = (day.getFullYear() - a.getFullYear()) * 12 + (day.getMonth() - a.getMonth())
   if (months < 0 || months % Math.max(1, cfg.every) !== 0) return false
   const lastOfMonth = new Date(day.getFullYear(), day.getMonth() + 1, 0).getDate()
   return day.getDate() === Math.min(a.getDate(), lastOfMonth)
 }
 
-function nextScheduledDay(card: SrsCard, from: Date): Date {
+function nextScheduledDay(card: Schedulable, from: Date): Date {
   const probe = startOfDay(from)
   for (let i = 0; i < 750; i++) {
     probe.setDate(probe.getDate() + 1)
@@ -117,8 +141,10 @@ function nextScheduledDay(card: SrsCard, from: Date): Date {
  * When is this card next due? Returns a timestamp (may be in the past =
  * due now), or null when it can never come due (archived / expired).
  */
-export function dueAt(card: SrsCard, now: Date): number | null {
-  if (card.archived) return null
+export function dueAt(card: Schedulable, now: Date): number | null {
+  if (card.archived || card.deactivated) return null
+  // A suspension outranks every schedule below it.
+  if (card.suspendedUntil && now.getTime() < card.suspendedUntil) return card.suspendedUntil
 
   if (card.type === 'temp' && card.temp) {
     if (now.getTime() > card.temp.until) return null // expired — sweep will archive
@@ -165,9 +191,23 @@ export function dueAt(card: SrsCard, now: Date): number | null {
   return Number.isFinite(due) ? due : null
 }
 
-export function isDue(card: SrsCard, now: Date): boolean {
+export function isDue(card: Schedulable, now: Date): boolean {
   const due = dueAt(card, now)
   return due !== null && due <= now.getTime()
+}
+
+/**
+ * The order a card queue is served in: soonest due first. Every daily card
+ * without a set time falls due at the same midnight, so that tie decides most of
+ * a routine deck. Left alone it lands on insertion order, oldest first;
+ * `newestRoutineFirst` breaks it by creation date the other way. A tie-break,
+ * not a separate rule: a routine set for 09:00 still precedes one set for 17:00.
+ */
+export function reviewOrder(now: Date, newestRoutineFirst: boolean) {
+  const addedAt = (c: Schedulable) => (c.type === 'routine' ? c.createdAt ?? 0 : 0)
+  return (a: Schedulable, b: Schedulable): number =>
+    (dueAt(a, now) ?? 0) - (dueAt(b, now) ?? 0) ||
+    (newestRoutineFirst ? addedAt(b) - addedAt(a) : 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -186,7 +226,7 @@ export interface ReviewResult {
 
 /** Apply a rating. Always updates the FSRS memory model; routine/temp cards
  * additionally advance their own schedule only on correct (rating > Again). */
-export function applyReview(card: SrsCard, rating: 1 | 2 | 3 | 4, now: Date): ReviewResult {
+export function applyReview(card: Schedulable, rating: 1 | 2 | 3 | 4, now: Date): ReviewResult {
   const live = toLive(card.fsrs)
   const retrievabilityBefore = retrievability(card, now)
   const next = engine.next(live, now, rating as Grade)
@@ -222,7 +262,7 @@ export function applyReview(card: SrsCard, rating: 1 | 2 | 3 | 4, now: Date): Re
 
 /** Estimated probability of recall right now — the "knowledge" metric.
  * Works for archived cards too: memory keeps decaying after archival. */
-export function retrievability(card: SrsCard, now: Date): number {
+export function retrievability(card: Schedulable, now: Date): number {
   if (card.fsrs.reps === 0) return 0
   try {
     const r = engine.get_retrievability(toLive(card.fsrs), now, false)
@@ -237,7 +277,7 @@ export function retrievability(card: SrsCard, now: Date): number {
 }
 
 /** Predicted next intervals for the four ratings (standard cards). */
-export function previewIntervals(card: SrsCard, now: Date): Record<1 | 2 | 3 | 4, string> {
+export function previewIntervals(card: Schedulable, now: Date): Record<1 | 2 | 3 | 4, string> {
   const rec = engine.repeat(toLive(card.fsrs), now)
   const label = (g: Grade) => {
     const due = new Date(rec[g].card.due).getTime()
@@ -265,7 +305,7 @@ export function fmtInterval(ms: number): string {
 }
 
 /** Human description of a card's schedule, for chips and lists. */
-export function scheduleLabel(card: SrsCard): string {
+export function scheduleLabel(card: Schedulable): string {
   if (card.type === 'routine' && card.routine) {
     const c = card.routine
     const unit = c.every === 1 ? c.unit : `${c.every} ${c.unit}s`

@@ -53,11 +53,24 @@ export interface CardRef {
   createdAt: number
 }
 
+/** What the "Expand references" copy toggle reaches (Arete Settings, ⌘,). */
+export interface ExpandScope {
+  /** Text block references and tag-group references paste as their text. */
+  blockRefs: boolean
+  /** Inline @-mentions and linked pages paste as the whole page, inlined. */
+  mentions: boolean
+  /** Subpages created on the page inline too — recursively. */
+  subpages: boolean
+}
+
 export interface SrsCard {
   id: string
   front: string
   back: string
-  tags: string[]
+  /** Deprecated: card tags are no longer created, edited or shown. Cards
+   * written before 0.0.8 may still carry them; they are left untouched on
+   * disk (so older builds keep reading them) but nothing reads them now. */
+  tags?: string[]
   /** Deck = the page it was created from; null = unfiled. */
   pageId: string | null
   refs: CardRef[]
@@ -67,6 +80,12 @@ export interface SrsCard {
   fsrs: FsrsState
   archived: boolean
   archivedAt?: number
+  /** Deactivated: sits out of Review but stays visible in Cards. */
+  deactivated?: boolean
+  deactivatedAt?: number
+  /** Flagged as difficult by hand — lets Review set these aside. Absent on
+   * cards that were never flagged, so older vault files are unchanged. */
+  difficult?: boolean
   createdAt: number
   updatedAt: number
   /** Per-day progress for routine/temp scheduling (local date 'YYYY-MM-DD'). */
@@ -89,6 +108,21 @@ export interface ReviewLogEntry {
   difficulty: number
   /** Estimated recall probability the moment before this review. */
   retrievability: number
+}
+
+// ---------------------------------------------------------------------------
+// Threads and snippets were a retired feature: prompts you wrote into on a
+// schedule. The UI and actions are gone, but vaults that used it still hold
+// those records in `.arete/srs/*.json`. They ride through the sync opaquely —
+// merged by the same freshness rule as cards — so nothing already written is
+// deleted from disk just because this build no longer shows it.
+// ---------------------------------------------------------------------------
+
+export interface RetiredRecord {
+  id: string
+  updatedAt?: number
+  fsrs?: FsrsState
+  [key: string]: unknown
 }
 
 // ---------------------------------------------------------------------------

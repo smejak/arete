@@ -11,6 +11,7 @@ import {
 } from '../../lib/db'
 import { cx } from '../../lib/util'
 import { Popover } from '../Popover'
+import { openExternal } from '../../lib/links'
 
 /** Commit helper: title lives on the page, everything else in props. */
 function useCommit(field: Field, row: Page) {
@@ -528,7 +529,7 @@ export function Cell({
           title="Open link"
           onClick={e => {
             e.stopPropagation()
-            window.open(/^https?:\/\//.test(value) ? value : 'https://' + value, '_blank', 'noopener')
+            openExternal(value)
           }}
         >
           <ArrowUpRight size={13} strokeWidth={2} />

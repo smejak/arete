@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware'
 import type {
   CardRef,
   CardType,
+  RetiredRecord,
   ReviewLogEntry,
   RoutineConfig,
   SrsCard,
@@ -10,6 +11,8 @@ import type {
 } from './types'
 import { applyReview, newFsrsState, scheduleLabel } from '../lib/srs'
 import { appendEvent, recordCardVersion, recordPageVersion } from '../lib/history'
+import { debouncedJSONStorage } from '../lib/persist'
+import { mutedFromLog, type DeckMutes } from '../lib/srs-sync'
 import { stripMd } from '../lib/util'
 import { useStore } from './store'
 
@@ -20,25 +23,40 @@ export interface CreateCardInput {
   id?: string
   front: string
   back: string
-  tags: string[]
   pageId: string | null
   refs: CardRef[]
   type: CardType
   routine?: RoutineConfig
   temp?: TempConfig
+  difficult?: boolean
 }
 
 interface SrsState {
   cards: Record<string, SrsCard>
+  /** Threads and snippets from a retired feature. Nothing reads or edits them
+   * any more; they are only carried through the vault sync so entries already
+   * written are not silently deleted from disk. */
+  threads: Record<string, RetiredRecord>
+  snippets: Record<string, RetiredRecord>
   logs: ReviewLogEntry[]
   /** Tombstones (id → deletedAt) so deletions replicate across devices
    * through the vault instead of resurrecting on merge. */
   graveyard: Record<string, number>
+  /** Decks (page ids) whose cards sit out of Review — id → when muted.
+   * DERIVED from deckMuteLog; the UI filters on this. */
+  mutedDecks: Record<string, number>
+  /** The durable form: every mute/unmute as a stamped record, merged
+   * last-writer-wins across devices through the vault's srs files. */
+  deckMuteLog: DeckMutes
+  /** Serve routine cards due at the same moment newest-first (see reviewOrder).
+   * A preference of this device, so it stays out of the vault's srs files. */
+  newestRoutineFirst: boolean
+  setNewestRoutineFirst: (on: boolean) => void
 
   createCard: (input: CreateCardInput) => string
   updateCard: (
     id: string,
-    patch: Partial<Pick<SrsCard, 'front' | 'back' | 'tags' | 'pageId' | 'type' | 'routine' | 'temp'>>,
+    patch: Partial<Pick<SrsCard, 'front' | 'back' | 'pageId' | 'type' | 'routine' | 'temp' | 'difficult'>>,
   ) => void
   toggleArchive: (id: string) => void
   deleteCard: (id: string) => void
@@ -48,6 +66,13 @@ interface SrsState {
   setArchived: (ids: string[], archived: boolean) => number
   /** Delete a whole selection. Returns how many were removed. */
   deleteCards: (ids: string[]) => number
+  /** Deactivate or reactivate a selection: out of Review, still in Cards.
+   * Returns how many actually changed. */
+  setDeactivated: (ids: string[], deactivated: boolean) => number
+  /** Flag or unflag cards as difficult. A label, not an edit: no history
+   * version, but it bumps updatedAt so the flag wins the vault merge. */
+  setDifficult: (ids: string[], difficult: boolean) => number
+  setDeckMuted: (pageId: string, muted: boolean) => void
   reviewCard: (id: string, rating: 1 | 2 | 3 | 4, elapsedMs: number) => void
   /** Auto-archive expired temporary cards. Safe to call often. */
   sweep: (now?: number) => void
@@ -84,8 +109,14 @@ export const useSrsStore = create<SrsState>()(
   persist(
     (set, get) => ({
       cards: {},
+      threads: {},
+      snippets: {},
       logs: [],
       graveyard: {},
+      mutedDecks: {},
+      deckMuteLog: {},
+      newestRoutineFirst: false,
+      setNewestRoutineFirst: on => set({ newestRoutineFirst: on }),
 
       createCard: input => {
         const id = input.id ?? crypto.randomUUID()
@@ -94,12 +125,12 @@ export const useSrsStore = create<SrsState>()(
           id,
           front: input.front,
           back: input.back,
-          tags: input.tags ?? [],
           pageId: input.pageId,
           refs: input.refs ?? [],
           type: input.type,
           routine: input.routine,
           temp: input.temp,
+          ...(input.difficult ? { difficult: true } : {}),
           fsrs: newFsrsState(new Date(now)),
           archived: false,
           createdAt: now,
@@ -203,6 +234,69 @@ export const useSrsStore = create<SrsState>()(
         return going.length
       },
 
+      setDeactivated: (ids, deactivated) => {
+        const now = Date.now()
+        const before = get().cards
+        const changing = ids.filter(id => before[id] && !!before[id].deactivated !== deactivated)
+        if (!changing.length) return 0
+        set(s => {
+          const cards = { ...s.cards }
+          for (const id of changing) {
+            cards[id] = {
+              ...cards[id],
+              deactivated,
+              deactivatedAt: deactivated ? now : undefined,
+              // updatedAt is the content clock: bumping it lets the flag
+              // out-rank stale copies of this card in the vault merge.
+              updatedAt: now,
+            }
+          }
+          return { cards }
+        })
+        journal('card-deactivate', () => {
+          for (const id of changing) {
+            const card = get().cards[id]
+            recordCardVersion(card, deactivated ? 'deactivate' : 'reactivate', scheduleLabel(card))
+            appendEvent({
+              kind: deactivated ? 'card-deactivate' : 'card-reactivate',
+              label: snippet(card.front),
+              cardId: id,
+              pageId: card.pageId ?? undefined,
+            })
+          }
+        })
+        return changing.length
+      },
+
+      setDifficult: (ids, difficult) => {
+        const now = Date.now()
+        const before = get().cards
+        const changing = ids.filter(id => before[id] && !!before[id].difficult !== difficult)
+        if (!changing.length) return 0
+        set(s => {
+          const cards = { ...s.cards }
+          for (const id of changing) {
+            const card: SrsCard = { ...cards[id], updatedAt: now }
+            // Unflagging drops the key, keeping never-flagged cards unchanged on disk.
+            if (difficult) card.difficult = true
+            else delete card.difficult
+            cards[id] = card
+          }
+          return { cards }
+        })
+        return changing.length
+      },
+
+      setDeckMuted: (pageId, muted) => {
+        set(s => {
+          const deckMuteLog = {
+            ...s.deckMuteLog,
+            [pageId]: { on: muted, at: Date.now() },
+          }
+          return { deckMuteLog, mutedDecks: mutedFromLog(deckMuteLog) }
+        })
+      },
+
       reviewCard: (id, rating, elapsedMs) => {
         const prev = get().cards[id]
         if (!prev) return
@@ -272,7 +366,42 @@ export const useSrsStore = create<SrsState>()(
     {
       name: 'arete-srs',
       version: 1,
-      partialize: s => ({ cards: s.cards, logs: s.logs, graveyard: s.graveyard }),
+      // Same IndexedDB home as the page store — this one starved first when
+      // localStorage hit quota, freezing reviews and deactivations alike.
+      // Debounced: cards + 20k logs must not re-stringify per store set.
+      storage: debouncedJSONStorage(1000),
+      partialize: s => ({
+        cards: s.cards,
+        threads: s.threads,
+        snippets: s.snippets,
+        logs: s.logs,
+        graveyard: s.graveyard,
+        mutedDecks: s.mutedDecks,
+        deckMuteLog: s.deckMuteLog,
+        newestRoutineFirst: s.newestRoutineFirst,
+      }),
+      // Mutes toggled before the log existed live only in the derived map —
+      // lift them into the log on rehydrate so they sync out without a
+      // fresh toggle.
+      merge: (persisted, current) => {
+        const merged = { ...current, ...(persisted as Partial<SrsState>) }
+        const log = { ...(merged.deckMuteLog ?? {}) }
+        for (const [id, at] of Object.entries(merged.mutedDecks ?? {})) {
+          if (!log[id]) log[id] = { on: true, at: typeof at === 'number' ? at : Date.now() }
+        }
+        merged.deckMuteLog = log
+        merged.mutedDecks = mutedFromLog(log)
+        // Retired-feature data: kept for the vault sync, never read. Stores
+        // persisted before it existed carry neither map.
+        merged.threads = merged.threads ?? {}
+        merged.snippets = merged.snippets ?? {}
+        // Fields of the retired feature that no longer belong in state.
+        const legacy = merged as Partial<SrsState> & Record<string, unknown>
+        delete legacy.mutedThreadDecks
+        delete legacy.threadMuteLog
+        delete legacy.snippetDrafts
+        return merged
+      },
     },
   ),
 )

@@ -6,9 +6,12 @@ import { useSrsStore } from '../store/srs-store'
 import { childrenOf, descendantsOf, ancestorsOf, extractText } from './tree'
 import { markdownToDoc, sanitizeFilename } from './markdown'
 import { applySorts, cellText, evalFilter, isEmptyCell, orderedFields } from './db'
-import { getMedia, withBaseTarget } from './media'
+import { collectMediaRefs, getMedia, withBaseTarget } from './media'
+import { clampPriority, PRIORITY_MAX } from './priority'
 import { isAudioName } from './audio'
 import { COVERS } from './covers'
+import { safeHref } from './links'
+import { ownValue } from './safe-json'
 import { dueAt, fmtInterval, previewIntervals, retrievability, scheduleLabel } from './srs'
 import { refText } from './refs'
 import { stripMd } from './util'
@@ -22,6 +25,7 @@ import {
   type ProgressData,
 } from './progress'
 import { iconText } from './icon'
+import { PLANNER_PAD, PX_PER_MIN, hourLabel, layoutColumns, sanitizeSpan, spanLabel } from './planner'
 
 // The export wears Arete's own stylesheets rather than a hand-kept copy of
 // them, so a change to the app's look lands in every export that follows
@@ -34,6 +38,7 @@ import pageCss from '../styles/page.css?raw'
 import editorCss from '../styles/editor.css?raw'
 import menusCss from '../styles/menus.css?raw'
 import progressCss from '../styles/progress.css?raw'
+import plannerCss from '../styles/planner.css?raw'
 import audioCss from '../styles/audio.css?raw'
 import dbCss from '../styles/db.css?raw'
 import srsCss from '../styles/srs.css?raw'
@@ -58,6 +63,13 @@ const AUDIO_EXPORT_LIMIT = 8 * 1024 * 1024
 /** The app's iframe sandbox, verbatim — an embed gets scripts and nothing
  * else, in an export exactly as in the editor. */
 const EMBED_SANDBOX = 'allow-scripts'
+
+/** The stylesheet math needs, pinned by hash: the recipient's browser fetches
+ * it from a CDN, and a tampered copy must fail to load rather than restyle a
+ * document that came from us. Bump all three together when katex moves. */
+const KATEX_CSS_VERSION = '0.19.1'
+const KATEX_CSS_SRI = 'sha384-WwGtaC6ywCHxA5cstpj/3+xIZvTez8dq2IcBQaXRkenHZ7FVVq1ZROtURwfbtTlG'
+const KATEX_CSS_LINK = `<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@${KATEX_CSS_VERSION}/dist/katex.min.css" integrity="${KATEX_CSS_SRI}" crossorigin="anonymous">`
 
 const esc = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -184,6 +196,13 @@ function inlineHtml(nodes: JSONContent[] | undefined, ctx: Ctx): string {
       if (n.type === 'mathInline') {
         return `<span class="math-inline">${math((n.attrs?.latex as string) ?? '', false, ctx)}</span>`
       }
+      if (n.type === 'priority') {
+        const v = clampPriority(n.attrs?.value)
+        const bars = Array.from({ length: PRIORITY_MAX }, (_, i) =>
+          `<span class="priority-bar${i < v ? ' is-on' : ''}"></span>`,
+        ).join('')
+        return `<span class="priority-inline"><span class="priority-bars">${bars}</span></span>`
+      }
       if (n.type === 'footnote') {
         const id = (n.attrs?.id as string) ?? String(ctx.fns.length)
         ctx.fns.push({ id, md: (n.attrs?.md as string) ?? '' })
@@ -195,7 +214,7 @@ function inlineHtml(nodes: JSONContent[] | undefined, ctx: Ctx): string {
         const title = page ? page.title || 'Untitled' : 'Missing page'
         const glyph = `<span class="pm-icon">${pageIconHtml(page?.icon, 13.5)}</span>`
         if (page && ctx.exported.has(page.id)) {
-          return `<span class="page-mention" data-goto="${page.id}">${glyph}<span class="pm-title">${esc(title)}</span></span>`
+          return `<span class="page-mention" data-goto="${escAttr(page.id)}">${glyph}<span class="pm-title">${esc(title)}</span></span>`
         }
         return `<span class="page-mention is-gone">${glyph}<span class="pm-title">${esc(title)}</span></span>`
       }
@@ -212,9 +231,13 @@ function inlineHtml(nodes: JSONContent[] | undefined, ctx: Ctx): string {
           case 'strike': out = `<s>${out}</s>`; break
           case 'code': out = `<code>${out}</code>`; break
           case 'highlight': out = `<mark>${out}</mark>`; break
-          case 'link':
-            out = `<a href="${escAttr((m.attrs?.href as string) ?? '#')}" target="_blank" rel="noopener">${out}</a>`
+          case 'link': {
+            // An export is opened by someone who trusts its author less than
+            // its author does: a `javascript:` link stays plain text.
+            const href = safeHref((m.attrs?.href as string) ?? '')
+            if (href) out = `<a href="${escAttr(href)}" target="_blank" rel="noopener">${out}</a>`
             break
+          }
           case 'cardref': {
             const cardId = (m.attrs?.cardId as string) ?? ''
             const refId = (m.attrs?.refId as string) ?? ''
@@ -263,7 +286,7 @@ function dbTableHtml(dbPage: Page, ctx: Ctx): string {
     childrenOf(ctx.pages, dbPage.id).filter(r => evalFilter(db, view.filter, r)),
   )
   const widthOf = (fieldId: string, type: string) =>
-    view.columnMeta[fieldId]?.width ?? (type === 'title' ? 220 : 140)
+    Number(view.columnMeta[fieldId]?.width) || (type === 'title' ? 220 : 140)
   const total = fields.reduce((sum, f) => sum + widthOf(f.id, f.type), 0)
 
   const head = fields
@@ -293,7 +316,7 @@ function dbTableHtml(dbPage: Page, ctx: Ctx): string {
             inner = ids
               .map(id => {
                 const o = f.config.options?.find(x => x.id === id)
-                return o ? `<span class="db-chip dbo-${o.color}">${esc(o.name)}</span>` : ''
+                return o ? `<span class="db-chip dbo-${escAttr(String(o.color))}">${esc(o.name)}</span>` : ''
               })
               .join(' ')
           } else {
@@ -325,6 +348,28 @@ function progressHtml(data: ProgressData): string {
     })
     .join('')
   return `<div class="progress-block" data-type="progress"><div class="progress-shell"><div class="progress-row" style="--pr-size:${data.size}px">${cells}</div></div></div>`
+}
+
+/** The day as drawn in the editor, frozen: same grid, same columns. */
+function plannerHtml(node: JSONContent, ctx: Ctx): string {
+  const events = node.content ?? []
+  const spans = events.map(ev => sanitizeSpan(ev.attrs?.start, ev.attrs?.end))
+  const cols = layoutColumns(spans)
+  const hours = Array.from(
+    { length: 24 },
+    (_, h) => `<span style="top:${PLANNER_PAD + h * 60 * PX_PER_MIN}px">${esc(hourLabel(h))}</span>`,
+  ).join('')
+  const blocks = events
+    .map((ev, i) => {
+      const s = spans[i]
+      const len = s.end - s.start
+      const size = len <= 15 ? ' is-tiny' : len <= 30 ? ' is-short' : ''
+      const style = `--s:${s.start};--e:${s.end};--col:${cols[i].col};--cols:${cols[i].cols}`
+      const body = (ev.content ?? []).map(c => blockHtml(c, ctx)).join('')
+      return `<div class="planner-event pe-laid${size}" style="${style}" title="${escAttr(spanLabel(s))}"><div class="pe-body">${body}</div></div>`
+    })
+    .join('')
+  return `<div class="planner is-static" data-type="planner"><div class="planner-hours">${hours}</div><div class="planner-events">${blocks}</div></div>`
 }
 
 function blockHtml(node: JSONContent, ctx: Ctx): string {
@@ -366,7 +411,7 @@ function blockHtml(node: JSONContent, ctx: Ctx): string {
       const title = page ? page.title || 'Untitled' : 'Missing page'
       const glyph = `<span class="plb-icon">${pageIconHtml(page?.icon, 16)}</span>`
       if (page && ctx.exported.has(page.id)) {
-        return `<div class="page-link-block"><button type="button" class="plb" data-goto="${page.id}">${glyph}<span class="plb-title">${esc(title)}</span></button></div>`
+        return `<div class="page-link-block"><button type="button" class="plb" data-goto="${escAttr(page.id)}">${glyph}<span class="plb-title">${esc(title)}</span></button></div>`
       }
       return `<div class="page-link-block"><span class="plb">${glyph}<span class="plb-title plb-gone">${esc(title)}</span></span></div>`
     }
@@ -380,7 +425,7 @@ function blockHtml(node: JSONContent, ctx: Ctx): string {
       const src = `<span class="bref-src"><span class="bref-src-icon">${pageIconHtml(page?.icon, 11)}</span>${esc(page ? page.title || 'Untitled' : 'Page not in this export')}</span>`
       const body = `<span class="bref-mark">${icon('corner-down-right', 13, 1.9)}</span><span class="bref-text">${esc(text)}</span>${src}`
       return inside
-        ? `<div class="block-ref"><button type="button" class="bref" data-goto="${page.id}" data-flash="${escAttr(text)}">${body}</button></div>`
+        ? `<div class="block-ref"><button type="button" class="bref" data-goto="${escAttr(page.id)}" data-flash="${escAttr(text)}">${body}</button></div>`
         : `<div class="block-ref"><span class="bref">${body}</span></div>`
     }
     case 'imageBlock': {
@@ -390,7 +435,7 @@ function blockHtml(node: JSONContent, ctx: Ctx): string {
         return `<div class="image-block"><span class="media-missing">${icon('file-text', 15)}Missing image${name ? ': ' + esc(name) : ''}</span></div>`
       }
       const width = node.attrs?.width ? ` style="width:${Number(node.attrs.width)}px"` : ''
-      return `<div class="image-block" data-type="image"><div class="image-shell"><img src="${media.dataUrl}" alt="${escAttr(name)}"${width}></div></div>`
+      return `<div class="image-block" data-type="image"><div class="image-shell"><img src="${escAttr(media.dataUrl)}" alt="${escAttr(name)}"${width}></div></div>`
     }
     case 'htmlBlock': {
       const media = ctx.media.get((node.attrs?.mediaId as string) ?? '')
@@ -409,13 +454,15 @@ function blockHtml(node: JSONContent, ctx: Ctx): string {
     }
     case 'progressBlock':
       return progressHtml(sanitizeProgress(node.attrs))
+    case 'planner':
+      return plannerHtml(node, ctx)
     case 'audioBlock': {
       const media = ctx.media.get((node.attrs?.mediaId as string) ?? '')
       const name = (node.attrs?.name as string) || 'Audio'
       if (!media?.dataUrl) {
         return `<div class="audio-block"><div class="audio-shell is-missing">${icon('audio-lines', 15)}<span class="audio-note">Not included: ${esc(name)}</span></div></div>`
       }
-      return `<div class="audio-block" data-type="audio"><div class="audio-shell is-player" data-audio title="Play"><audio src="${media.dataUrl}" preload="metadata"></audio><div class="audio-face"><span class="audio-glyph">${icon('play', 17, 2.2)}</span><span class="audio-time">0:00</span><span class="audio-gap"></span><button type="button" class="audio-rate" title="Playback speed">1×</button></div><div class="audio-scrub" title="Seek"><div class="audio-scrub-fill"></div></div></div></div>`
+      return `<div class="audio-block" data-type="audio"><div class="audio-shell is-player" data-audio title="Play"><audio src="${escAttr(media.dataUrl)}" preload="metadata"></audio><div class="audio-face"><span class="audio-glyph">${icon('play', 17, 2.2)}</span><span class="audio-time">0:00</span><span class="audio-gap"></span><button type="button" class="audio-rate" title="Playback speed">1×</button></div><div class="audio-scrub" title="Seek"><div class="audio-scrub-fill"></div></div></div></div>`
     }
     case 'table': {
       const rows = node.content ?? []
@@ -439,18 +486,11 @@ function blockHtml(node: JSONContent, ctx: Ctx): string {
 // Assembly
 // ---------------------------------------------------------------------------
 
-const EXPORT_MEDIA_NODES = new Set(['imageBlock', 'htmlBlock', 'audioBlock'])
-
 function collectMediaIds(pages: Page[]): Map<string, string> {
   const out = new Map<string, string>()
-  const walk = (n: JSONContent | undefined) => {
-    if (!n) return
-    if (n.type && EXPORT_MEDIA_NODES.has(n.type) && typeof n.attrs?.mediaId === 'string') {
-      out.set(n.attrs.mediaId, (n.attrs.name as string) || 'file')
-    }
-    n.content?.forEach(walk)
+  for (const p of pages) {
+    for (const [id, name] of collectMediaRefs(p.content)) out.set(id, name)
   }
-  pages.forEach(p => walk(p.content ?? undefined))
   return out
 }
 
@@ -554,7 +594,6 @@ export async function buildHtmlExport(
       back: c.back ? renderMd(c.back) : '',
       text: stripMd(c.front) || 'Untitled card',
       backText: stripMd(c.back),
-      tags: c.tags,
       type: c.type,
       archived: c.archived,
       pageId: c.pageId && exported.has(c.pageId) ? c.pageId : null,
@@ -583,7 +622,7 @@ export async function buildHtmlExport(
       const head = `<div class="page-head">${page.icon ? `<div class="page-icon">${pageIconHtml(page.icon, 52)}</div>` : ''}<h1 class="page-title">${esc(page.title || 'Untitled')}</h1></div>`
 
       if (page.db) {
-        return `<div class="page-doc" data-page="${id}" hidden><div class="db-fullpage">${head}${dbTableHtml(page, ctx)}</div></div>`
+        return `<div class="page-doc" data-page="${escAttr(id)}" hidden><div class="db-fullpage">${head}${dbTableHtml(page, ctx)}</div></div>`
       }
 
       ctx.fns = [] // footnote numbering restarts on every page
@@ -596,8 +635,8 @@ export async function buildHtmlExport(
             )
             .join('')}</div>`
         : ''
-      const cover = page.cover ? COVERS[page.cover] : null
-      return `<div class="page-doc" data-page="${id}" hidden>${cover ? `<div class="page-cover" style="background:${cover.css.replace(/\s+/g, ' ')}"></div>` : ''}<div class="page font-${page.font || 'sans'}${cover ? ' has-cover' : ''}">${head}<div class="editor-shell"><div class="tiptap ProseMirror">${body}</div></div><div class="editor-tail"></div>${notes}</div></div>`
+      const cover = page.cover ? ownValue(COVERS, page.cover) : null
+      return `<div class="page-doc" data-page="${escAttr(id)}" hidden>${cover ? `<div class="page-cover" style="background:${cover.css.replace(/\s+/g, ' ')}"></div>` : ''}<div class="page font-${escAttr(page.font || 'sans')}${cover ? ' has-cover' : ''}">${head}<div class="editor-shell"><div class="tiptap ProseMirror">${body}</div></div><div class="editor-tail"></div>${notes}</div></div>`
     })
     .join('\n')
 
@@ -619,9 +658,7 @@ export async function buildHtmlExport(
   )
   const roots = ids.filter(id => !tree[id].parent)
 
-  const katexCss = ctx.hasMath.value
-    ? '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">'
-    : ''
+  const katexCss = ctx.hasMath.value ? KATEX_CSS_LINK : ''
 
   const data = {
     root: rootId,
@@ -653,7 +690,7 @@ try {
   document.documentElement.dataset.theme = 'light'
 }
 </script>
-<style>${baseCss}${sidebarCss}${pageCss}${editorCss}${menusCss}${progressCss}${audioCss}${dbCss}${srsCss}${EXPORT_CSS}</style>
+<style>${baseCss}${sidebarCss}${pageCss}${editorCss}${menusCss}${progressCss}${plannerCss}${audioCss}${dbCss}${srsCss}${EXPORT_CSS}</style>
 </head>
 <body>
 <div class="app" data-sidebar="open">
@@ -786,6 +823,9 @@ var vPage=document.getElementById('v-page'),vReview=document.getElementById('v-r
 
 function el(html){var d=document.createElement('div');d.innerHTML=html;return d.firstElementChild}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+// Ids come from vault files and may hold quotes; a selector built from one
+// has to stay a selector. (CSS.escape is for identifiers, not quoted values.)
+function q(s){return String(s).replace(/["\\\\]/g,'\\\\$&')}
 function fmtMs(ms){var s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
 
 // ---------------------------------------------------------------- theme ----
@@ -894,7 +934,7 @@ function show(id){
 // Same three-layout rule as the app: notes beside a centered column, the
 // column leaning left when the margin is tight, nothing when there is no room.
 function layoutNotes(id){
-  var doc=document.querySelector('.page-doc[data-page="'+id+'"]');
+  var doc=document.querySelector('.page-doc[data-page="'+q(id)+'"]');
   if(!doc)return;
   var page=doc.querySelector('.page'),margin=doc.querySelector('.fn-margin');
   if(!page||!margin)return;
@@ -908,7 +948,7 @@ function layoutNotes(id){
   margin.style.width=Math.max(90,Math.min(210,room))+'px';
   var bottom=-1e9;
   Array.prototype.forEach.call(margin.querySelectorAll('.fn-note'),function(note){
-    var ref=page.querySelector('.fn-ref[data-fn="'+note.getAttribute('data-fn')+'"]');
+    var ref=page.querySelector('.fn-ref[data-fn="'+q(note.getAttribute('data-fn'))+'"]');
     if(!ref||!ref.offsetParent){note.style.display='none';return}
     note.style.display='';
     var block=ref;
@@ -925,7 +965,7 @@ window.addEventListener('resize',function(){if(view==='page'&&current)layoutNote
 // The app's flash, copied: a stylesheet keyed on the data attribute, because
 // the class would not survive a re-render there. Here it just keeps parity.
 function flashRefs(cardId,refId){
-  var sel='span.cardref[data-card="'+cardId+'"]'+(refId?'[data-ref="'+refId+'"]':'');
+  var sel='span.cardref[data-card="'+q(cardId)+'"]'+(refId?'[data-ref="'+q(refId)+'"]':'');
   var span=document.querySelector('.page-doc:not([hidden]) '+sel);
   if(!span)return false;
   span.scrollIntoView({block:'center',behavior:'smooth'});
@@ -1149,7 +1189,7 @@ function paintCardList(){
     if(cStatus!=='all'&&(cStatus==='archived')!==!!c.archived)return false;
     if(cType!=='all'&&c.type!==cType)return false;
     if(cDeck==='unfiled'?!!c.pageId:cDeck!=='all'&&c.pageId!==cDeck)return false;
-    if(q&&(c.text+' '+c.backText+' '+c.tags.join(' ')).toLowerCase().indexOf(q)<0)return false;
+    if(q&&(c.text+' '+c.backText).toLowerCase().indexOf(q)<0)return false;
     return true;
   });
   var host=document.getElementById('cards-list');
@@ -1162,8 +1202,7 @@ function paintCardList(){
           // not data-card: that attribute belongs to the highlight spans.
           '<button type="button" class="card-row-body" data-open-card="'+esc(c.id)+'">'+typeChip(c,false)+
           '<span class="card-row-main"><span class="card-row-front">'+esc(c.text)+'</span>'+
-          '<span class="card-row-sub">'+(c.backText?'<span class="card-row-back">'+esc(c.backText)+'</span>':'')+
-          c.tags.map(function(t){return '<span class="tag-chip">#'+esc(t)+'</span>'}).join('')+'</span></span>'+
+          '<span class="card-row-sub">'+(c.backText?'<span class="card-row-back">'+esc(c.backText)+'</span>':'')+'</span></span>'+
           '<span class="card-row-deck">'+esc(deckTitle(c))+'</span>'+
           '<span class="card-row-r">'+(c.recall===null?'—':c.recall+'%')+'</span>'+
           '<span class="card-row-due'+(due==='due now'?' is-due':'')+'">'+due+'</span></button></div>';
@@ -1295,7 +1334,7 @@ document.addEventListener('click',function(e){
   var fnRef=e.target.closest('.fn-ref');
   if(fnRef){
     var doc=fnRef.closest('.page-doc');
-    var note=doc.querySelector('.fn-note[data-fn="'+fnRef.getAttribute('data-fn')+'"]');
+    var note=doc.querySelector('.fn-note[data-fn="'+q(fnRef.getAttribute('data-fn'))+'"]');
     if(note&&!note.closest('.fn-margin').hidden){
       note.classList.remove('is-hot');void note.offsetWidth;note.classList.add('is-hot');
     }

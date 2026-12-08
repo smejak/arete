@@ -215,6 +215,33 @@ export const ImageBlock = Node.create({
 // enabled for interactive embeds; on iOS the app CSP blocks their network egress.
 const EMBED_SANDBOX = 'allow-scripts'
 
+/** Desktop sets this at build time (vite.config.ts). A srcdoc frame inherits
+ * the app's CSP, which forbids the very inline scripts an embed exists to run,
+ * so the file is posted into a blank host page that has no CSP of its own;
+ * the sandbox above is the wall either way. Builds without a host page (the
+ * iPhone app, whose CSP allows inline scripts) stay on srcdoc. */
+const EMBED_HOST = import.meta.env.VITE_EMBED_HOST as string | undefined
+
+function EmbedFrame({ html, title }: { html: string; title: string }) {
+  const ref = useRef<HTMLIFrameElement>(null)
+  useEffect(() => {
+    if (!EMBED_HOST) return
+    // Stays subscribed: moving a block re-parents the iframe, which reloads it
+    // and has the host ask again.
+    const onMessage = (e: MessageEvent) => {
+      const frame = ref.current?.contentWindow
+      if (frame && e.source === frame && e.data === 'arete-embed-ready') frame.postMessage(html, '*')
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
+  }, [html])
+  return EMBED_HOST ? (
+    <iframe ref={ref} src={EMBED_HOST} title={title} sandbox={EMBED_SANDBOX} />
+  ) : (
+    <iframe srcDoc={html} title={title} sandbox={EMBED_SANDBOX} />
+  )
+}
+
 function HtmlView({ node, selected }: NodeViewProps) {
   const rawText = useMediaText(node.attrs.mediaId as string)
   const doc = rawText === null ? null : withBaseTarget(rawText)
@@ -243,7 +270,7 @@ function HtmlView({ node, selected }: NodeViewProps) {
         </div>
         <div className="html-frame" style={{ height }}>
           {doc !== null ? (
-            <iframe srcDoc={doc} title={name} sandbox={EMBED_SANDBOX} />
+            <EmbedFrame html={doc} title={name} />
           ) : (
             <span className="media-missing">
               <FileCode2 size={15} strokeWidth={1.7} />
@@ -270,7 +297,7 @@ function HtmlView({ node, selected }: NodeViewProps) {
                   <X size={14} strokeWidth={1.8} />
                 </button>
               </div>
-              <iframe srcDoc={doc} title={name} sandbox={EMBED_SANDBOX} />
+              <EmbedFrame html={doc} title={name} />
             </div>
           </div>,
           document.body,

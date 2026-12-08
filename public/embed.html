@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Arete embed</title>
+<!--
+  Host page for HTML embeds. It carries no CSP on purpose: an embed's inline
+  scripts have to run here, and the app's policy forbids them. It only ever
+  loads inside <iframe sandbox="allow-scripts"> (a null origin, no Tauri IPC,
+  no storage), and that sandbox is what confines the embed. See EmbedFrame in
+  src/editor/nodes/Media.tsx.
+-->
+<script>
+  addEventListener('message', function show(e) {
+    if (e.source !== parent || typeof e.data !== 'string') return
+    removeEventListener('message', show)
+    document.open()
+    document.write(e.data)
+    document.close()
+  })
+  parent.postMessage('arete-embed-ready', '*')
+</script>

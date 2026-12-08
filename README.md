@@ -10,7 +10,7 @@ Arete is a workspace that combines note-taking with spaced repetition.
 
 1. **Download the app.** It's free, all your files are local, and no data ever
    leaves your computer.
-   [Download `Arete-v0.0.7.dmg`](https://github.com/smejak/arete/releases/download/v0.0.7/Arete-v0.0.7.dmg),
+   [Download `Arete-v0.0.8.dmg`](https://github.com/smejak/arete/releases/download/v0.0.8/Arete-v0.0.8.dmg),
    or browse all [releases](https://github.com/smejak/arete/releases).
    *(Apple Silicon macOS. Signed and notarized by Apple: the first launch asks
    once for confirmation and opens, with no security warning to work around

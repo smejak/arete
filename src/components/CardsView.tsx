@@ -3,6 +3,8 @@ import {
   Archive,
   ArchiveRestore,
   CalendarClock,
+  CirclePause,
+  CirclePlay,
   ExternalLink,
   FileText,
   Layers,
@@ -26,7 +28,8 @@ import {
 } from '../lib/history'
 import { cx, fmtRelative, stripMd } from '../lib/util'
 import type { CardType, SrsCard } from '../store/types'
-import { CardForm, draftFromCard, emptyDraft, parseTags, type CardDraft } from './CardComposer'
+import { CardForm, draftFromCard, emptyDraft, type CardDraft } from './CardComposer'
+import { Select } from './Select'
 
 const TYPE_ICON = { standard: Repeat, routine: CalendarClock, temp: Timer } as const
 
@@ -41,6 +44,9 @@ function dueLabel(card: SrsCard, now: number): string {
 export function CardsView() {
   const cards = useSrsStore(s => s.cards)
   const setArchived = useSrsStore(s => s.setArchived)
+  const setDeactivated = useSrsStore(s => s.setDeactivated)
+  const mutedDecks = useSrsStore(s => s.mutedDecks)
+  const setDeckMuted = useSrsStore(s => s.setDeckMuted)
   const deleteCards = useSrsStore(s => s.deleteCards)
   const pages = useStore(s => s.pages)
   const nowTick = useClock(s => s.nowTick)
@@ -49,7 +55,8 @@ export function CardsView() {
   const [deck, setDeck] = useState<'all' | 'unfiled' | string>('all')
   const [type, setType] = useState<'all' | CardType>('all')
   const [status, setStatus] = useState<'active' | 'archived' | 'all'>('active')
-  const [tag, setTag] = useState<'all' | string>('all')
+  const [deact, setDeact] = useState<'all' | 'yes' | 'no'>('all')
+  const [difficult, setDifficult] = useState<'all' | 'yes' | 'no'>('all')
   const [editing, setEditing] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set())
@@ -66,8 +73,6 @@ export function CardsView() {
       .sort((a, b) => a.title.localeCompare(b.title))
   }, [all, pages])
 
-  const tags = useMemo(() => [...new Set(all.flatMap(c => c.tags))].sort(), [all])
-
   const filtered = useMemo(() => {
     const query = q.trim().toLowerCase()
     return all
@@ -75,15 +80,21 @@ export function CardsView() {
         if (status !== 'all' && (status === 'archived') !== c.archived) return false
         if (type !== 'all' && c.type !== type) return false
         if (deck === 'unfiled' ? c.pageId !== null : deck !== 'all' && c.pageId !== deck) return false
-        if (tag !== 'all' && !c.tags.includes(tag)) return false
+        if (deact !== 'all') {
+          // Same rule as the row's chip: a card in a deactivated deck sits out
+          // of Review just as surely as one deactivated on its own.
+          const out = !!c.deactivated || !!(c.pageId && mutedDecks[c.pageId])
+          if (out !== (deact === 'yes')) return false
+        }
+        if (difficult !== 'all' && !!c.difficult !== (difficult === 'yes')) return false
         if (query) {
-          const hay = (c.front + ' ' + c.back + ' ' + c.tags.join(' ')).toLowerCase()
+          const hay = (c.front + ' ' + c.back).toLowerCase()
           if (!hay.includes(query)) return false
         }
         return true
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)
-  }, [all, q, deck, type, status, tag])
+  }, [all, q, deck, type, status, deact, difficult, mutedDecks])
 
   // A selection only ever means the rows you can see: narrowing the filters,
   // or deleting cards, drops whatever left the list rather than keeping it
@@ -124,6 +135,8 @@ export function CardsView() {
   const chosen = useMemo(() => filtered.filter(c => selected.has(c.id)), [filtered, selected])
   const activeChosen = chosen.filter(c => !c.archived).length
   const archivedChosen = chosen.length - activeChosen
+  const deactivatedChosen = chosen.filter(c => c.deactivated).length
+  const activatableChosen = chosen.length - deactivatedChosen
   const clearSelection = () => {
     anchor.current = null
     setSelected(new Set())
@@ -149,45 +162,98 @@ export function CardsView() {
               spellCheck={false}
             />
           </div>
-          <select className="cf-mini cf-select" value={deck} onChange={e => setDeck(e.target.value)}>
-            <option value="all">All decks</option>
-            <option value="unfiled">Unfiled</option>
-            {decks.map(d => (
-              <option key={d.id} value={d.id}>
-                {d.title}
-              </option>
-            ))}
-          </select>
-          <select
-            className="cf-mini cf-select"
+          <Select
+            title="Filter by deck"
+            value={deck}
+            onChange={setDeck}
+            options={[
+              { value: 'all', label: 'All decks' },
+              { value: 'unfiled', label: 'Unfiled' },
+              ...decks.map(d => ({ value: d.id, label: d.title })),
+            ]}
+          />
+          <Select
+            title="Filter by type"
             value={type}
-            onChange={e => setType(e.target.value as typeof type)}
-          >
-            <option value="all">All types</option>
-            <option value="standard">Spaced</option>
-            <option value="routine">Routine</option>
-            <option value="temp">Temporary</option>
-          </select>
-          <select
-            className="cf-mini cf-select"
+            onChange={v => setType(v as typeof type)}
+            options={[
+              { value: 'all', label: 'All types' },
+              { value: 'standard', label: 'Spaced' },
+              { value: 'routine', label: 'Routine' },
+              { value: 'temp', label: 'Temporary' },
+            ]}
+          />
+          <Select
+            title="Filter by status"
             value={status}
-            onChange={e => setStatus(e.target.value as typeof status)}
-          >
-            <option value="active">Active</option>
-            <option value="archived">Archived</option>
-            <option value="all">All</option>
-          </select>
-          {tags.length > 0 && (
-            <select className="cf-mini cf-select" value={tag} onChange={e => setTag(e.target.value)}>
-              <option value="all">All tags</option>
-              {tags.map(t => (
-                <option key={t} value={t}>
-                  #{t}
-                </option>
-              ))}
-            </select>
-          )}
+            onChange={v => setStatus(v as typeof status)}
+            options={[
+              { value: 'active', label: 'Active' },
+              { value: 'archived', label: 'Archived' },
+              { value: 'all', label: 'All' },
+            ]}
+          />
+          <Select
+            title="Filter by whether the card is deactivated"
+            value={deact}
+            onChange={v => setDeact(v as typeof deact)}
+            options={[
+              { value: 'all', label: 'Deactivated: any' },
+              { value: 'no', label: 'Not deactivated' },
+              { value: 'yes', label: 'Deactivated' },
+            ]}
+          />
+          <Select
+            title="Filter by the difficult flag"
+            value={difficult}
+            onChange={v => setDifficult(v as typeof difficult)}
+            options={[
+              { value: 'all', label: 'Difficult: any' },
+              { value: 'no', label: 'Not difficult' },
+              { value: 'yes', label: 'Difficult' },
+            ]}
+          />
         </div>
+
+        {deck !== 'all' && deck !== 'unfiled' && decks.some(d => d.id === deck) && (
+          <div className="deck-banner">
+            <span className="deck-banner-name">
+              {pages[deck] && iconText(pages[deck].icon) + ' '}
+              {decks.find(d => d.id === deck)!.title}
+            </span>
+            {mutedDecks[deck] ? (
+              <>
+                <span className="deact-chip">deactivated</span>
+                <span className="deck-banner-note">
+                  This deck sits out of Review until you reactivate it.
+                </span>
+              </>
+            ) : (
+              <span className="deck-banner-note">All of this deck’s cards review as usual.</span>
+            )}
+            <span className="cards-bulk-gap" />
+            <button
+              type="button"
+              className="pop-action"
+              title={
+                mutedDecks[deck]
+                  ? 'Bring the whole deck back into Review'
+                  : 'Keep every card, but sit the whole deck out of Review'
+              }
+              onClick={() => setDeckMuted(deck, !mutedDecks[deck])}
+            >
+              {mutedDecks[deck] ? (
+                <>
+                  <CirclePlay size={12} strokeWidth={2} /> Reactivate deck
+                </>
+              ) : (
+                <>
+                  <CirclePause size={12} strokeWidth={2} /> Deactivate deck
+                </>
+              )}
+            </button>
+          </div>
+        )}
 
         {selected.size > 0 && (
           <div className="cards-bulk">
@@ -259,6 +325,38 @@ export function CardsView() {
                     <ArchiveRestore size={12} strokeWidth={2} /> Unarchive {archivedChosen}
                   </button>
                 )}
+                {activatableChosen > 0 && (
+                  <button
+                    type="button"
+                    className="pop-action"
+                    title="Sit out of Review, stay visible here"
+                    onClick={() => {
+                      setDeactivated(
+                        chosen.map(c => c.id),
+                        true,
+                      )
+                      clearSelection()
+                    }}
+                  >
+                    <CirclePause size={12} strokeWidth={2} /> Deactivate {activatableChosen}
+                  </button>
+                )}
+                {deactivatedChosen > 0 && (
+                  <button
+                    type="button"
+                    className="pop-action"
+                    title="Bring back into Review"
+                    onClick={() => {
+                      setDeactivated(
+                        chosen.map(c => c.id),
+                        false,
+                      )
+                      clearSelection()
+                    }}
+                  >
+                    <CirclePlay size={12} strokeWidth={2} /> Reactivate {deactivatedChosen}
+                  </button>
+                )}
                 <button type="button" className="pop-action is-danger" onClick={() => setConfirming(true)}>
                   <Trash2 size={12} strokeWidth={2} /> Delete…
                 </button>
@@ -282,10 +380,17 @@ export function CardsView() {
               const deckPage = card.pageId ? pages[card.pageId] : null
               const r = retrievability(card, new Date(nowTick))
               const isSelected = selected.has(card.id)
+              const deckMuted = !!(card.pageId && mutedDecks[card.pageId])
+              const suspended = !!card.deactivated || deckMuted
               return (
                 <div
                   key={card.id}
-                  className={cx('card-row', card.archived && 'is-archived', isSelected && 'is-selected')}
+                  className={cx(
+                    'card-row',
+                    card.archived && 'is-archived',
+                    suspended && !card.archived && 'is-deactivated',
+                    isSelected && 'is-selected',
+                  )}
                 >
                   <input
                     type="checkbox"
@@ -304,12 +409,12 @@ export function CardsView() {
                     <span className="card-row-main">
                       <span className="card-row-front">{stripMd(card.front) || 'Untitled card'}</span>
                       <span className="card-row-sub">
+                        {card.difficult && <span className="difficult-chip">difficult</span>}
+                        {card.deactivated && <span className="deact-chip">deactivated</span>}
+                        {!card.deactivated && deckMuted && (
+                          <span className="deact-chip">deck deactivated</span>
+                        )}
                         {card.back && <span className="card-row-back">{stripMd(card.back)}</span>}
-                        {card.tags.map(t => (
-                          <span key={t} className="tag-chip">
-                            #{t}
-                          </span>
-                        ))}
                       </span>
                     </span>
                     <span className="card-row-deck">
@@ -322,8 +427,8 @@ export function CardsView() {
                     <span className="card-row-r" title="Estimated recall right now">
                       {card.fsrs.reps > 0 ? Math.round(r * 100) + '%' : '—'}
                     </span>
-                    <span className={cx('card-row-due', !card.archived && dueLabel(card, nowTick) === 'due now' && 'is-due')}>
-                      {dueLabel(card, nowTick)}
+                    <span className={cx('card-row-due', !card.archived && !suspended && dueLabel(card, nowTick) === 'due now' && 'is-due')}>
+                      {suspended && !card.archived ? 'deactivated' : dueLabel(card, nowTick)}
                     </span>
                   </button>
                 </div>
@@ -374,12 +479,12 @@ function NewCardModal({ onClose }: { onClose: () => void }) {
                 createCard({
                   front: draft.front.trim(),
                   back: draft.back.trim(),
-                  tags: parseTags(draft.tagsText),
                   pageId: draft.pageId,
                   refs: [],
                   type: draft.type,
                   routine: draft.type === 'routine' ? draft.routine : undefined,
                   temp: draft.type === 'temp' ? draft.temp : undefined,
+                  difficult: draft.difficult,
                 })
                 onClose()
               }}
@@ -399,6 +504,7 @@ function CardEditModal({ id, onClose }: { id: string; onClose: () => void }) {
   const card = useSrsStore(s => s.cards[id])
   const updateCard = useSrsStore(s => s.updateCard)
   const toggleArchive = useSrsStore(s => s.toggleArchive)
+  const setDeactivated = useSrsStore(s => s.setDeactivated)
   const deleteCard = useSrsStore(s => s.deleteCard)
   const pages = useStore(s => s.pages)
   const flashRefs = useStore(s => s.flashRefs)
@@ -422,13 +528,14 @@ function CardEditModal({ id, onClose }: { id: string; onClose: () => void }) {
     updateCard(id, {
       front: draft.front.trim(),
       back: draft.back.trim(),
-      tags: parseTags(draft.tagsText),
       // Re-filing is safe for highlight-born cards: their ref chips carry
       // their own page ids, so ref navigation survives a deck change.
       pageId: draft.pageId,
       type: draft.type,
       routine: draft.type === 'routine' ? draft.routine : undefined,
       temp: draft.type === 'temp' ? draft.temp : undefined,
+      // undefined, not false, so an unflagged card carries no key on disk.
+      difficult: draft.difficult || undefined,
     })
     onClose()
   }
@@ -439,6 +546,26 @@ function CardEditModal({ id, onClose }: { id: string; onClose: () => void }) {
         <div className="modal-head">
           <span className="modal-title">Edit card</span>
           <div className="modal-head-actions">
+            <button
+              type="button"
+              className="pop-action"
+              onClick={() => setDeactivated([id], !card.deactivated)}
+              title={
+                card.deactivated
+                  ? 'Bring back into Review'
+                  : 'Sit out of Review, stay visible in Cards'
+              }
+            >
+              {card.deactivated ? (
+                <>
+                  <CirclePlay size={12} strokeWidth={2} /> Reactivate
+                </>
+              ) : (
+                <>
+                  <CirclePause size={12} strokeWidth={2} /> Deactivate
+                </>
+              )}
+            </button>
             <button
               type="button"
               className="pop-action"
@@ -466,6 +593,12 @@ function CardEditModal({ id, onClose }: { id: string; onClose: () => void }) {
             <div className="card-archived-note">
               Archived {card.archivedAt ? fmtRelative(card.archivedAt) : ''} — kept forever, never
               scheduled. Its memory estimate keeps decaying below.
+            </div>
+          )}
+          {card.deactivated && !card.archived && (
+            <div className="card-archived-note">
+              Deactivated {card.deactivatedAt ? fmtRelative(card.deactivatedAt) : ''} — sits out of
+              Review until you reactivate it.
             </div>
           )}
 
@@ -540,7 +673,6 @@ function CardEditModal({ id, onClose }: { id: string; onClose: () => void }) {
                     {v.back && <span className="card-hist-back">{v.back}</span>}
                     <span className="card-hist-meta">
                       {v.type} · {v.schedule}
-                      {v.tags.length > 0 && ' · ' + v.tags.map(t => '#' + t).join(' ')}
                     </span>
                   </span>
                   <span className="card-hist-ts">

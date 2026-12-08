@@ -25,7 +25,13 @@ export function collectRefTexts(content: JSONContent | null | undefined, cardId:
 }
 
 /** Live text for one ref, falling back to the snapshot taken at creation. */
-export function refText(pages: Pages, card: SrsCard, ref: CardRef): { text: string; live: boolean } {
+/** `card` only supplies the id the highlight marks are keyed by, so threads
+ * resolve their context refs through here too. */
+export function refText(
+  pages: Pages,
+  card: { id: string },
+  ref: CardRef,
+): { text: string; live: boolean } {
   const page = pages[ref.pageId]
   if (page) {
     const live = collectRefTexts(page.content, card.id).get(ref.refId)

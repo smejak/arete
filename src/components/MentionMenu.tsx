@@ -1,7 +1,8 @@
 import { createPortal } from 'react-dom'
-import { FileText, Plus } from 'lucide-react'
+import { Plus } from 'lucide-react'
 import type { MentionEntry } from '../editor/MentionCommand'
 import { useStore } from '../store/store'
+import { PageIcon } from '../lib/icon'
 import { ancestorsOf } from '../lib/tree'
 import { useMenuPosition, type SuggestView } from './SlashMenu'
 
@@ -39,7 +40,7 @@ export function MentionMenu({ view }: { view: SuggestView<MentionEntry> }) {
         return (
           <button key={entry.id} {...rowProps}>
             <span className="mention-icon">
-              {entry.page.icon ?? <FileText size={15} strokeWidth={1.7} />}
+              <PageIcon icon={entry.page.icon} size={15} strokeWidth={1.7} />
             </span>
             <span className="mention-text">
               <span className="mention-title">{entry.page.title || 'Untitled'}</span>

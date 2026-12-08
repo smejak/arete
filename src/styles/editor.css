@@ -533,6 +533,66 @@
   box-shadow: none;
 }
 
+/* ----------------------------- priority bars ------------------------------ */
+/* Inline atom: five equal bars, text-height. Armed (fresh from the / menu,
+   or clicked while set) it previews the hovered level as a translucent wash;
+   a click hardens it. */
+
+.tiptap .priority-inline {
+  display: inline-flex;
+  vertical-align: -0.12em;
+  padding: 0 2px;
+  border-radius: 4px;
+  transition: background 0.12s ease, box-shadow 0.12s ease;
+}
+
+.tiptap .priority-inline:hover {
+  background: var(--bg-hover);
+}
+
+.tiptap .priority-inline.is-editing,
+.tiptap .priority-inline.is-editing:hover {
+  background: var(--accent-soft);
+}
+
+.tiptap .priority-inline.is-selected {
+  background: var(--glow);
+}
+
+.priority-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  height: 0.98em;
+  cursor: pointer;
+}
+
+.priority-bar {
+  display: inline-flex;
+  align-items: flex-end;
+  width: 10px;
+  height: 100%;
+}
+
+.priority-bar::before {
+  content: '';
+  width: 7px;
+  height: 100%;
+  margin: 0 auto;
+  border-radius: 2px;
+  background: var(--progress-track);
+  transition: background 0.1s ease, opacity 0.1s ease;
+}
+
+.priority-bar.is-on::before {
+  background: var(--accent);
+}
+
+/* The hover preview: the level you would get, not yet the one you have. */
+.priority-bar.is-ghost::before {
+  background: var(--accent);
+  opacity: 0.45;
+}
+
 .math-empty {
   color: var(--text-3);
   font-style: italic;

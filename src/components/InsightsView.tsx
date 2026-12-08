@@ -2,6 +2,8 @@ import { useMemo, useState, useSyncExternalStore } from 'react'
 import {
   Archive,
   ArchiveRestore,
+  CirclePause,
+  CirclePlay,
   FilePlus2,
   FileText,
   Pencil,
@@ -20,6 +22,7 @@ import {
   type KbEvent,
   type KbEventKind,
 } from '../lib/history'
+import { iconText } from '../lib/icon'
 import { cx, stripMd } from '../lib/util'
 
 const DAY_MS = 86_400_000
@@ -61,6 +64,7 @@ export function InsightsView() {
 function Overview() {
   const cards = useSrsStore(s => s.cards)
   const logs = useSrsStore(s => s.logs)
+  const mutedDecks = useSrsStore(s => s.mutedDecks)
   const pages = useStore(s => s.pages)
   const nowTick = useClock(s => s.nowTick)
 
@@ -93,6 +97,7 @@ function Overview() {
     }
 
     const due = active.filter(c => {
+      if (c.pageId && mutedDecks[c.pageId]) return false
       const d = dueAt(c, now)
       return d !== null && d <= now.getTime()
     }).length
@@ -111,7 +116,7 @@ function Overview() {
           pid === '∅'
             ? 'Unfiled'
             : pages[pid]
-              ? `${pages[pid].icon ?? '📄'} ${pages[pid].title || 'Untitled'}`
+              ? `${iconText(pages[pid].icon)} ${pages[pid].title || 'Untitled'}`
               : '(deleted page)',
         count,
       }))
@@ -164,7 +169,7 @@ function Overview() {
       bins,
       totalReviews: logs.length,
     }
-  }, [cards, logs, pages, nowTick])
+  }, [cards, logs, mutedDecks, pages, nowTick])
 
   return (
     <>
@@ -375,6 +380,8 @@ const EVENT_ICON: Record<KbEventKind, typeof FileText> = {
   'card-edit': Pencil,
   'card-archive': Archive,
   'card-unarchive': ArchiveRestore,
+  'card-deactivate': CirclePause,
+  'card-reactivate': CirclePlay,
   'card-delete': Trash2,
 }
 
@@ -387,6 +394,8 @@ const EVENT_VERB: Record<KbEventKind, string> = {
   'card-edit': 'card edited',
   'card-archive': 'card archived',
   'card-unarchive': 'card unarchived',
+  'card-deactivate': 'card deactivated',
+  'card-reactivate': 'card reactivated',
   'card-delete': 'card deleted',
 }
 
@@ -399,6 +408,9 @@ function Timeline() {
     const events = readEvents().slice().reverse()
     const byDay = new Map<string, KbEvent[]>()
     for (const e of events) {
+      // Older logs can hold kinds this build no longer records (the retired
+      // thread/snippet events); there is nothing to draw them with.
+      if (!(e.kind in EVENT_ICON)) continue
       const d = localDay(e.ts)
       byDay.set(d, [...(byDay.get(d) ?? []), e])
     }

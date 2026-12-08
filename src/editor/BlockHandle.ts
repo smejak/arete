@@ -3,6 +3,8 @@ import { Fragment, Slice } from '@tiptap/pm/model'
 import { NodeSelection, Plugin, PluginKey } from '@tiptap/pm/state'
 import { dropPoint } from '@tiptap/pm/transform'
 import type { EditorView } from '@tiptap/pm/view'
+import { blockSelectKey } from './BlockSelect'
+import { useStore } from '../store/store'
 
 export interface BlockHandleOptions {
   /** Called when the handle is clicked: top-level block pos + handle rect. */
@@ -238,8 +240,24 @@ export const BlockHandle = Extension.create<BlockHandleOptions>({
             const rect = dom.getBoundingClientRect()
             // List items sit past their marker — park the handle left of the
             // bullet/number instead of on top of it.
-            const type = view.state.doc.nodeAt(pos)?.type.name
+            const blockNode = view.state.doc.nodeAt(pos)
+            const type = blockNode?.type.name
             const offset = type === 'listItem' || type === 'taskItem' ? 56 : 30
+            currentPos = pos
+            handle.style.display = 'grid'
+            if (blockNode?.isAtom) {
+              // Atom tiles (subpage links, tables, media) have no text line:
+              // center on the VISIBLE tile — the wrapper's box can start
+              // above it (margins) and drift the dots off-center, and its
+              // left edge is where the gutter really begins.
+              const tile = (dom.firstElementChild as HTMLElement | null) ?? dom
+              const tr = tile.getBoundingClientRect()
+              const h = Math.max(24, Math.min(34, Math.round(tr.height)))
+              handle.style.height = `${h}px`
+              handle.style.top = `${tr.top + tr.height / 2 - h / 2 - shellRect.top}px`
+              handle.style.left = `${tr.left - shellRect.left - offset}px`
+              return
+            }
             // Center on the block's FIRST TEXT LINE, not its box: the first
             // <p> inside (list items, toggles, callouts) is where the line
             // actually lives, and its padding-top shifts the line down —
@@ -252,8 +270,6 @@ export const BlockHandle = Extension.create<BlockHandleOptions>({
             const padTop = parseFloat(cs.paddingTop) || 0
             const lineTop = lineEl.getBoundingClientRect().top + padTop
             const h = Math.max(24, Math.min(34, Math.round(line)))
-            currentPos = pos
-            handle.style.display = 'grid'
             handle.style.height = `${h}px`
             handle.style.top = `${lineTop + line / 2 - h / 2 - shellRect.top}px`
             handle.style.left = `${rect.left - shellRect.left - offset}px`
@@ -296,12 +312,20 @@ export const BlockHandle = Extension.create<BlockHandleOptions>({
             if (!node) return
 
             // A block inside a wider selection drags the WHOLE selection —
-            // that's how several blocks move together. The selection expands
-            // to full sibling blocks (top-level, or inside a toggle/callout)
-            // so the move never splits a paragraph.
+            // that's how several blocks move together. The band's own range
+            // is checked FIRST: a sweep over atom tiles (subpage links) has
+            // no text positions for the TextSelection to hold, so the text
+            // selection collapses and only the plugin state knows the truth.
             const sel = view.state.selection
             let range: { from: number; to: number } | null = null
-            if (!sel.empty) {
+            const band = blockSelectKey.getState(view.state)
+            if (band) {
+              const blockEnd = currentPos + node.nodeSize
+              const covers = band.from <= currentPos && band.to >= blockEnd
+              const wider = band.from < currentPos || band.to > blockEnd
+              if (covers && wider) range = { from: band.from, to: band.to }
+            }
+            if (!range && !sel.empty) {
               const $f = doc.resolve(sel.from)
               const $t = doc.resolve(sel.to)
               const nr = $f.blockRange($t)
@@ -381,8 +405,25 @@ export const BlockHandle = Extension.create<BlockHandleOptions>({
             if (event.dataTransfer) {
               event.dataTransfer.effectAllowed = 'copyMove'
               event.dataTransfer.setData('text/plain', selection.node.textContent || ' ')
-              const dom = view.nodeDOM(dragPos)
-              if (dom instanceof HTMLElement) event.dataTransfer.setDragImage(dom, 0, 12)
+              if (node.isAtom) {
+                // A full-width tile screenshot makes a lumbering drag image —
+                // atoms travel as a compact pill naming what's being moved.
+                const label =
+                  node.type.name === 'pageLink' || node.type.name === 'databaseBlock'
+                    ? useStore.getState().pages[node.attrs.pageId as string]?.title || 'Untitled'
+                    : node.type.name === 'imageBlock'
+                      ? (node.attrs.name as string) || 'image'
+                      : node.textContent.slice(0, 40) || node.type.name
+                const ghost = document.createElement('div')
+                ghost.className = 'drag-ghost'
+                ghost.textContent = label
+                document.body.appendChild(ghost)
+                event.dataTransfer.setDragImage(ghost, 12, 14)
+                window.setTimeout(() => ghost.remove())
+              } else {
+                const dom = view.nodeDOM(dragPos)
+                if (dom instanceof HTMLElement) event.dataTransfer.setDragImage(dom, 0, 12)
+              }
             }
           }
 

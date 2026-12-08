@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { Suspense, lazy, useEffect } from 'react'
 import { useStore } from './store/store'
 import { useSrsStore } from './store/srs-store'
 import { useClock } from './store/clock'
@@ -16,10 +16,18 @@ import { SearchModal } from './components/SearchModal'
 import { BlockSearchModal } from './components/BlockSearchModal'
 import { GroupWindow } from './components/GroupWindow'
 import { TagManager } from './components/TagManager'
-import { ReviewView } from './components/ReviewView'
-import { CardsView } from './components/CardsView'
-import { InsightsView } from './components/InsightsView'
 import { HistoryStepper } from './components/HistoryStepper'
+
+// Rarely-open surfaces load on first use, so startup parses the editor and
+// not the review stack, the charts and the settings.
+const ReviewView = lazy(() => import('./components/ReviewView').then(m => ({ default: m.ReviewView })))
+const CardsView = lazy(() => import('./components/CardsView').then(m => ({ default: m.CardsView })))
+const InsightsView = lazy(() =>
+  import('./components/InsightsView').then(m => ({ default: m.InsightsView })),
+)
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then(m => ({ default: m.SettingsModal })),
+)
 
 export default function App() {
   const theme = useStore(s => s.theme)
@@ -28,19 +36,20 @@ export default function App() {
   const blockSearchOpen = useStore(s => s.blockSearchOpen)
   const openGroup = useStore(s => s.openGroup)
   const tagManagerOpen = useStore(s => s.tagManagerOpen)
+  const settingsOpen = useStore(s => s.settingsOpen)
+  const setSettingsOpen = useStore(s => s.setSettingsOpen)
   const stepper = useStore(s => s.stepper)
   const setTagManagerOpen = useStore(s => s.setTagManagerOpen)
   const setOpenGroup = useStore(s => s.setOpenGroup)
-  const pages = useStore(s => s.pages)
   const activePageId = useStore(s => s.activePageId)
-  const openPage = useStore(s => s.openPage)
-  const createPage = useStore(s => s.createPage)
+  // Narrow facts, not the pages map: subscribing to `pages` re-rendered the
+  // entire app shell (tabs, sidebar, topbar, editor mount) on every autosave.
+  const activeMissing = useStore(s => !s.activePageId || !s.pages[s.activePageId])
+  const activeIsDb = useStore(s => !!(s.activePageId && s.pages[s.activePageId]?.db))
   const toggleSidebar = useStore(s => s.toggleSidebar)
   const setSearchOpen = useStore(s => s.setSearchOpen)
   const view = useStore(s => s.view)
   const restoreNonce = useStore(s => s.restoreNonce)
-
-  const page = activePageId ? pages[activePageId] ?? null : null
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -53,16 +62,28 @@ export default function App() {
 
   // Self-heal: always have a page to show, and at least one tab.
   useEffect(() => {
-    if (!page) {
-      const first = childrenOf(pages, null)[0]
-      if (first) openPage(first.id)
-      else createPage({})
-    }
-  }, [page, pages, openPage, createPage])
+    if (!activeMissing) return
+    const s = useStore.getState()
+    const first = childrenOf(s.pages, null)[0]
+    if (first) s.openPage(first.id)
+    else s.createPage({})
+  }, [activeMissing])
 
   useEffect(() => {
-    useStore.getState().ensureTabs()
-    void import('./lib/vault').then(v => v.initVault())
+    // IndexedDB hydration is async — the vault load replaces store state, so
+    // it must wait for the cache to land first or the late-arriving cache
+    // would overwrite the fresher vault copy. ensureTabs waits too: it WRITES,
+    // and a write before hydration resolves persists the fresh seed over the
+    // real state — worse, the persist deletes the localStorage fallback copy
+    // mid-hydration. Reproduced downstream in arete-code on first IDB boot:
+    // pages re-seeded while cards survived.
+    void Promise.all([
+      import('./lib/persist').then(p => Promise.all([p.whenHydrated(useStore), p.whenHydrated(useSrsStore)])),
+    ]).then(() => {
+      useStore.getState().ensureTabs()
+      return import('./lib/vault').then(v => v.initVault())
+    })
+    void import('./lib/menu').then(m => m.installAppMenu())
   }, [])
 
   useEffect(() => {
@@ -71,9 +92,22 @@ export default function App() {
       if (e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setSearchOpen(!useStore.getState().searchOpen)
+      } else if (e.key.toLowerCase() === 'r' && !e.shiftKey && !e.altKey) {
+        // ⌘R — pull the folder back into the app. The watcher catches most
+        // outside edits on its own, but an assistant writing files behind the
+        // app's back is exactly the case where you want to ask rather than
+        // wonder. ⇧⌘R is deliberately left alone: it stays a real browser
+        // reload in the web build.
+        e.preventDefault()
+        void import('./lib/vault').then(v => v.syncVaultNow())
       } else if (e.key === '\\') {
         e.preventDefault()
         toggleSidebar()
+      } else if (e.key === ',') {
+        // Mirrors the native Settings… menu item, and is the only route in
+        // the browser build (which has no app menu).
+        e.preventDefault()
+        setSettingsOpen(true)
       } else if (e.key === 'ArrowLeft' && e.altKey) {
         // ⌥⌘← — ⌘[ belongs to the browser's own Back and can't be claimed
         e.preventDefault()
@@ -155,21 +189,30 @@ export default function App() {
           <Sidebar />
         </div>
         <main className="main">
-          <Topbar page={page} />
-          {view === 'page' && page && page.db && <DatabasePage key={page.id} pageId={page.id} />}
-          {view === 'page' && page && !page.db && (
-            <PageView key={page.id + ':' + restoreNonce} pageId={page.id} />
+          <Topbar />
+          {view === 'page' && activePageId && !activeMissing && activeIsDb && (
+            <DatabasePage key={activePageId} pageId={activePageId} />
+          )}
+          {view === 'page' && activePageId && !activeMissing && !activeIsDb && (
+            <PageView key={activePageId + ':' + restoreNonce} pageId={activePageId} />
           )}
           {stepper && <HistoryStepper />}
-          {view === 'review' && <ReviewView />}
-          {view === 'cards' && <CardsView />}
-          {view === 'insights' && <InsightsView />}
+          <Suspense fallback={null}>
+            {view === 'review' && <ReviewView />}
+            {view === 'cards' && <CardsView />}
+            {view === 'insights' && <InsightsView />}
+          </Suspense>
         </main>
       </div>
       {searchOpen && <SearchModal />}
       {blockSearchOpen && <BlockSearchModal />}
       {openGroup && <GroupWindow tag={openGroup} onClose={() => setOpenGroup(null)} />}
       {tagManagerOpen && <TagManager onClose={() => setTagManagerOpen(false)} />}
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal onClose={() => setSettingsOpen(false)} />
+        </Suspense>
+      )}
       <PagePeek />
     </div>
   )

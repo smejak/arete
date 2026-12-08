@@ -4,7 +4,7 @@ import { useStore } from '../store/store'
 import { useSrsStore } from '../store/srs-store'
 import { useClock } from '../store/clock'
 import { isDue } from '../lib/srs'
-import { childrenOf } from '../lib/tree'
+import { childIdsOf } from '../lib/tree'
 import { cx } from '../lib/util'
 import { PageTree, RootDropZone, TreeDndProvider } from './PageTree'
 import { VaultButton } from './VaultPopover'
@@ -24,7 +24,9 @@ function RidgeMark() {
 }
 
 export function Sidebar() {
-  const pages = useStore(s => s.pages)
+  // Root ids via the shared child index: stable identity across saves that
+  // don't reorder the roots, so typing doesn't re-render the whole sidebar.
+  const rootIds = useStore(s => childIdsOf(s.pages, null))
   const favorites = useStore(s => s.favorites)
   const toggleSidebar = useStore(s => s.toggleSidebar)
   const setSearchOpen = useStore(s => s.setSearchOpen)
@@ -33,14 +35,14 @@ export function Sidebar() {
   const setView = useStore(s => s.setView)
   const nowTick = useClock(s => s.nowTick)
   const cards = useSrsStore(s => s.cards)
-
-  const roots = useMemo(() => childrenOf(pages, null), [pages])
-  const favs = useMemo(() => favorites.filter(id => pages[id]), [favorites, pages])
+  const mutedDecks = useSrsStore(s => s.mutedDecks)
 
   const dueCount = useMemo(() => {
     const now = new Date(nowTick)
-    return Object.values(cards).filter(c => isDue(c, now)).length
-  }, [cards, nowTick])
+    return Object.values(cards).filter(
+      c => isDue(c, now) && !(c.pageId && mutedDecks[c.pageId]),
+    ).length
+  }, [cards, mutedDecks, nowTick])
 
   return (
     <aside className="sidebar">
@@ -90,14 +92,15 @@ export function Sidebar() {
 
       <TreeDndProvider>
         <div className="sidebar-scroll" role="tree">
-          {favs.length > 0 && (
+          {favorites.length > 0 && (
             <>
               <div className="section-label">Favorites</div>
-              <PageTree ids={favs} section="fav" />
+              {/* A favorite whose page is gone renders null in TreeItem. */}
+              <PageTree ids={favorites} section="fav" />
             </>
           )}
           <div className="section-label">Pages</div>
-          <PageTree ids={roots.map(r => r.id)} section="main" draggable />
+          <PageTree ids={rootIds} section="main" draggable />
           <RootDropZone />
         </div>
       </TreeDndProvider>

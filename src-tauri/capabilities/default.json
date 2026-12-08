@@ -1,13 +1,14 @@
 {
   "identifier": "default",
-  "description": "Arete main window: folder vaults anywhere the user points us.",
+  "description": "Arete main window. The static fs scope is the default vault; other vaults are granted at runtime by the folder dialog and restored in lib.rs.",
   "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
     "core:window:allow-toggle-maximize",
     "dialog:default",
-    "opener:default",
+    "opener:allow-open-url",
+    "opener:allow-default-urls",
     "fs:default",
     "fs:allow-read-text-file",
     "fs:allow-write-text-file",
@@ -20,7 +21,10 @@
     "fs:allow-unwatch",
     {
       "identifier": "fs:scope",
-      "allow": [{ "path": "**" }, { "path": "**/*" }, { "path": "**/.*" }, { "path": "**/.*/**" }]
+      "allow": [
+        { "path": "$DOCUMENT/Arete" },
+        { "path": "$DOCUMENT/Arete/**" }
+      ]
     }
   ]
 }

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { FolderOpen, HardDrive, Monitor, RefreshCw, Smartphone } from 'lucide-react'
 import { reconnectVault, switchVault, syncVaultNow, useVault } from '../lib/vault'
+import { isTauriEnv } from '../lib/fs-adapter'
 import { fmtRelative } from '../lib/util'
 import { cx } from '../lib/util'
 import { Popover } from './Popover'
@@ -122,7 +123,11 @@ export function VaultButton() {
                 <FolderOpen size={14} strokeWidth={1.8} />
                 {vault.name}
               </div>
-              <div className="vault-note">The browser needs a fresh grant to reopen this folder.</div>
+              <div className="vault-note">
+                {!isTauriEnv()
+                  ? 'The browser needs a fresh grant to reopen this folder.'
+                  : 'Arete can’t reach this folder. Reconnect and confirm it to carry on.'}
+              </div>
               <div className="vault-actions">
                 <button
                   type="button"

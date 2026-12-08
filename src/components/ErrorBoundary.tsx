@@ -7,6 +7,19 @@ interface State {
   error: Error | null
 }
 
+let crashed = false
+/**
+ * True once the boundary has caught a crash. The fallback replaces the whole
+ * tree, so every mounted component's cleanup runs — PageView's included, and
+ * its cleanup normally flushes the editor into the store and deletes the
+ * subpages whose owning blocks are gone from the doc. After a crash neither
+ * is trustworthy: a doc truncated by the same failure would be persisted
+ * over the good copy on disk, and its missing subpage blocks would be read
+ * as deliberate deletions (this deleted a real page once). The store and the
+ * vault already hold the last autosave; a reload re-reads the folder.
+ */
+export const hasCrashed = () => crashed
+
 /**
  * Catches render/commit-time crashes — a localStorage quota write failing
  * mid-commit was blanking the ENTIRE app to a dark screen that only an app
@@ -18,6 +31,7 @@ export class ErrorBoundary extends Component<Props, State> {
   state: State = { error: null }
 
   static getDerivedStateFromError(error: Error): State {
+    crashed = true
     return { error }
   }
 

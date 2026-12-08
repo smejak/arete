@@ -9,6 +9,56 @@ export function childrenOf(pages: Pages, parentId: string | null): Page[] {
     .sort((a, b) => a.order - b.order || a.createdAt - b.createdAt)
 }
 
+// ---------------------------------------------------------------------------
+// Shared children index for render-time callers.
+//
+// childrenOf() filters and sorts the whole map per call — fine in actions,
+// ruinous when every sidebar row runs it against a `pages` object whose
+// identity changes on every autosave. This index is built once per `pages`
+// object (WeakMap keyed) and, crucially, REUSES the previous index's id
+// arrays whenever a parent's children are unchanged — so a zustand selector
+// returning `childIdsOf(s.pages, id)` stays referentially stable across
+// saves that didn't touch that subtree, and the row doesn't re-render.
+// ---------------------------------------------------------------------------
+
+type ChildIndex = Map<string | null, string[]>
+
+const EMPTY_IDS: string[] = []
+const childIndexCache = new WeakMap<Pages, ChildIndex>()
+let prevChildIndex: ChildIndex | null = null
+
+function buildChildIndex(pages: Pages): ChildIndex {
+  const grouped = new Map<string | null, Page[]>()
+  for (const p of Object.values(pages)) {
+    const sibs = grouped.get(p.parentId)
+    if (sibs) sibs.push(p)
+    else grouped.set(p.parentId, [p])
+  }
+  const index: ChildIndex = new Map()
+  for (const [parentId, sibs] of grouped) {
+    sibs.sort((a, b) => a.order - b.order || a.createdAt - b.createdAt)
+    const ids = sibs.map(s => s.id)
+    const prev = prevChildIndex?.get(parentId)
+    index.set(
+      parentId,
+      prev && prev.length === ids.length && prev.every((v, i) => v === ids[i]) ? prev : ids,
+    )
+  }
+  return index
+}
+
+/** Ordered child ids of `parentId`, cached per `pages` object with stable
+ * array identities — safe to return straight from a zustand selector. */
+export function childIdsOf(pages: Pages, parentId: string | null): string[] {
+  let index = childIndexCache.get(pages)
+  if (!index) {
+    index = buildChildIndex(pages)
+    childIndexCache.set(pages, index)
+    prevChildIndex = index
+  }
+  return index.get(parentId) ?? EMPTY_IDS
+}
+
 /** All ids below `id`, depth-first. Does not include `id` itself. */
 export function descendantsOf(pages: Pages, id: string): string[] {
   const out: string[] = []

@@ -1,10 +1,11 @@
 import { create } from 'zustand'
-import { persist, createJSONStorage, type StateStorage } from 'zustand/middleware'
+import { persist } from 'zustand/middleware'
 import type { JSONContent } from '@tiptap/core'
 import type {
   CellValue,
   ColumnMeta,
   DatabaseDef,
+  ExpandScope,
   FieldType,
   FilterNode,
   FontKey,
@@ -21,6 +22,7 @@ import {
   stripOwnedLink,
 } from '../lib/tree'
 import { appendEvent, recordPageVersion, type PageVersion } from '../lib/history'
+import { debouncedJSONStorage } from '../lib/persist'
 import type { BlockHit } from '../lib/blocks'
 import type { BlockAddr, TagDef, TagKind } from '../lib/tags'
 import { changeFieldType, createDatabaseDef, defaultFieldName } from '../lib/db'
@@ -128,6 +130,24 @@ interface AreteState {
   /** Copying a page swaps block references for the text they point at. Off by
    * default: a reference is a pointer, and that is usually what you want. */
   copyRefsAsText: boolean
+  /** How far copyRefsAsText reaches — set in Arete Settings (⌘,). */
+  expandScope: ExpandScope
+  /** Copies include footnote content as `^[…]` — toggleable in the block
+   * handle menu for when pasted prose should travel without its margins. */
+  copyFootnotes: boolean
+  /** Text copied out of a page: plain text (off) or Arete's markdown (on).
+   * The rich-text flavor is the same either way. */
+  copyAsMarkdown: boolean
+  settingsOpen: boolean
+  /** Autosave pipeline (Arete Settings). Off, ⌘S saves and mints a history
+   * version — leaving only deliberately chosen states in the step-through.
+   * Navigating away or hiding the window still saves: no setting may turn
+   * the editor into a data-loss mode. */
+  autosaveEnabled: boolean
+  /** Editor → store debounce while autosave is on. */
+  autosaveDelayMs: number
+  /** Idle gap after a typing burst before a history version mints. */
+  historyIdleMs: number
   /** Page whose title input should grab focus on next mount (new/renamed pages). */
   pendingFocusId: string | null
   /** Which main surface is showing. */
@@ -171,6 +191,10 @@ interface AreteState {
   duplicatePage: (id: string) => string | null
   deletePage: (id: string) => void
   movePage: (id: string, spot: DropSpot) => void
+  /** Reparent only — for a subpage whose owner block already arrived in the
+   * new host's doc (cut/paste, cross-page drag). movePage would append a
+   * second block; this just moves the page in the tree. */
+  adoptPage: (id: string, parentId: string | null) => void
   toggleExpand: (key: string) => void
   toggleSidebar: () => void
   toggleTheme: () => void
@@ -187,6 +211,13 @@ interface AreteState {
   openStepper: (pageId: string, versionId?: string) => void
   closeStepper: () => void
   setCopyRefsAsText: (on: boolean) => void
+  setExpandScope: (patch: Partial<ExpandScope>) => void
+  setCopyFootnotes: (on: boolean) => void
+  setCopyAsMarkdown: (on: boolean) => void
+  setSettingsOpen: (open: boolean) => void
+  setAutosaveEnabled: (on: boolean) => void
+  setAutosaveDelayMs: (ms: number) => void
+  setHistoryIdleMs: (ms: number) => void
   clearPendingFocus: () => void
   setPeek: (pageId: string | null) => void
 
@@ -205,36 +236,6 @@ interface AreteState {
 }
 
 const seed = buildSeed()
-
-/**
- * localStorage that never throws. The persisted store is only a boot cache —
- * the vault folder on disk is the durable source of truth — so a quota (or
- * private-mode) failure drops the cache write with a warning instead of
- * throwing mid-commit, which React would turn into a blank, restart-only screen.
- */
-const safeStorage: StateStorage = {
-  getItem: name => {
-    try {
-      return localStorage.getItem(name)
-    } catch {
-      return null
-    }
-  },
-  setItem: (name, value) => {
-    try {
-      localStorage.setItem(name, value)
-    } catch (err) {
-      console.warn('arete: could not persist to localStorage (quota?)', err)
-    }
-  },
-  removeItem: name => {
-    try {
-      localStorage.removeItem(name)
-    } catch {
-      /* ignore */
-    }
-  },
-}
 
 export const useStore = create<AreteState>()(
   persist(
@@ -293,6 +294,13 @@ export const useStore = create<AreteState>()(
         tagManagerOpen: false,
         stepper: null,
         copyRefsAsText: false,
+        expandScope: { blockRefs: true, mentions: true, subpages: true },
+        copyFootnotes: true,
+        copyAsMarkdown: false,
+        settingsOpen: false,
+        autosaveEnabled: true,
+        autosaveDelayMs: 400,
+        historyIdleMs: 5000,
         pendingFocusId: null,
         view: 'page',
         flash: null,
@@ -559,6 +567,18 @@ export const useStore = create<AreteState>()(
           })
           if (!activePageId) get().createPage({})
         },
+
+        adoptPage: (id, parentId) =>
+          set(s => {
+            const page = s.pages[id]
+            if (!page || page.parentId === parentId || id === parentId) return s
+            // Adopting an ancestor into its own descendant would loop the tree.
+            if (parentId && inSubtree(s.pages, parentId, id)) return s
+            const order = childrenOf(s.pages, parentId).length
+            return {
+              pages: { ...s.pages, [id]: { ...page, parentId, order, updatedAt: Date.now() } },
+            }
+          }),
 
         movePage: (id, spot) => {
           const s = get()
@@ -907,6 +927,13 @@ export const useStore = create<AreteState>()(
         openStepper: (pageId, versionId) => set({ stepper: { pageId, versionId } }),
         closeStepper: () => set({ stepper: null }),
         setCopyRefsAsText: on => set({ copyRefsAsText: on }),
+        setExpandScope: patch => set(s => ({ expandScope: { ...s.expandScope, ...patch } })),
+        setCopyFootnotes: on => set({ copyFootnotes: on }),
+        setCopyAsMarkdown: on => set({ copyAsMarkdown: on }),
+        setSettingsOpen: open => set({ settingsOpen: open }),
+        setAutosaveEnabled: on => set({ autosaveEnabled: on }),
+        setAutosaveDelayMs: ms => set({ autosaveDelayMs: Math.min(10_000, Math.max(100, Math.round(ms))) }),
+        setHistoryIdleMs: ms => set({ historyIdleMs: Math.min(120_000, Math.max(1000, Math.round(ms))) }),
         clearPendingFocus: () => set({ pendingFocusId: null }),
         setPeek: pageId => set(s => (s.pages[pageId ?? ''] || pageId === null ? { peekPageId: pageId } : s)),
       }
@@ -914,7 +941,11 @@ export const useStore = create<AreteState>()(
     {
       name: 'arete',
       version: 1,
-      storage: createJSONStorage(() => safeStorage),
+      // IndexedDB, not localStorage: a real vault's page cache packed the
+      // localStorage quota to the byte and every further write silently
+      // failed (see lib/persist.ts for the whole story). Debounced: the
+      // stringify of every page's doc must not run per keystroke-autosave.
+      storage: debouncedJSONStorage(1000),
       partialize: s => ({
         pages: s.pages,
         favorites: s.favorites,
@@ -930,6 +961,12 @@ export const useStore = create<AreteState>()(
         // every group looking like a category that lost its colour.
         tagRegistry: s.tagRegistry,
         copyRefsAsText: s.copyRefsAsText,
+        expandScope: s.expandScope,
+        copyFootnotes: s.copyFootnotes,
+        copyAsMarkdown: s.copyAsMarkdown,
+        autosaveEnabled: s.autosaveEnabled,
+        autosaveDelayMs: s.autosaveDelayMs,
+        historyIdleMs: s.historyIdleMs,
       }),
     },
   ),

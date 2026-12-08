@@ -1,8 +1,9 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   CalendarClock,
   ChevronDown,
+  Flag,
   Highlighter,
   Inbox,
   Maximize2,
@@ -17,6 +18,7 @@ import { useStore } from '../store/store'
 import { localDay } from '../lib/srs'
 import { childrenOf } from '../lib/tree'
 import { cx } from '../lib/util'
+import { Select } from './Select'
 import { PageIcon } from '../lib/icon'
 import { CardTextEditor } from './CardTextEditor'
 import { Popover } from './Popover'
@@ -28,12 +30,13 @@ import { Popover } from './Popover'
 export interface CardDraft {
   front: string
   back: string
-  tagsText: string
   /** The page acting as this card's deck; null = unfiled. */
   pageId: string | null
   type: CardType
   routine: RoutineConfig
   temp: TempConfig
+  /** Flagged difficult — Review can set these aside. */
+  difficult: boolean
 }
 
 export const defaultRoutine = (): RoutineConfig => ({
@@ -54,25 +57,22 @@ export const defaultTemp = (): TempConfig => ({
 export const emptyDraft = (): CardDraft => ({
   front: '',
   back: '',
-  tagsText: '',
   pageId: null,
   type: 'standard',
   routine: defaultRoutine(),
   temp: defaultTemp(),
+  difficult: false,
 })
 
 export const draftFromCard = (card: SrsCard): CardDraft => ({
   front: card.front,
   back: card.back,
-  tagsText: card.tags.join(', '),
   pageId: card.pageId ?? null,
   type: card.type,
   routine: card.routine ?? defaultRoutine(),
   temp: card.temp ?? defaultTemp(),
+  difficult: !!card.difficult,
 })
-
-export const parseTags = (text: string) =>
-  Array.from(new Set(text.split(',').map(t => t.trim()).filter(Boolean)))
 
 const TYPES: { key: CardType; label: string; icon: typeof Repeat; blurb: string }[] = [
   { key: 'standard', label: 'Spaced', icon: Repeat, blurb: 'Classic spaced repetition — intervals grow as you remember.' },
@@ -177,11 +177,6 @@ export function CardForm({
   withDeck?: boolean
 }) {
   const patch = (p: Partial<CardDraft>) => onChange({ ...draft, ...p })
-  const patchRoutine = (p: Partial<RoutineConfig>) => patch({ routine: { ...draft.routine, ...p } })
-  const patchTemp = (p: Partial<TempConfig>) => patch({ temp: { ...draft.temp, ...p } })
-  const [newTime, setNewTime] = useState('12:00')
-
-  const untilDay = localDay(draft.temp.until)
 
   return (
     <div className="card-form">
@@ -198,18 +193,51 @@ export function CardForm({
         placeholder='Write the answer, or press "/" for blocks…'
         onChange={back => patch({ back })}
       />
-      <label className="cf-label" htmlFor="cf-tags">Tags</label>
-      <input
-        id="cf-tags"
-        className="cf-input"
-        value={draft.tagsText}
-        placeholder="comma, separated"
-        onChange={e => patch({ tagsText: e.target.value })}
-      />
+      <ScheduleFields draft={draft} onChange={patch} withDeck={withDeck} />
+      <button
+        type="button"
+        className={cx('cf-difficult', draft.difficult && 'is-on')}
+        aria-pressed={draft.difficult}
+        onClick={() => patch({ difficult: !draft.difficult })}
+      >
+        <Flag size={13} strokeWidth={1.9} />
+        <span>{draft.difficult ? 'Flagged difficult' : 'Flag as difficult'}</span>
+        <span className="cf-difficult-sub">Review can set difficult cards aside</span>
+      </button>
+    </div>
+  )
+}
 
+/** Deck + schedule controls for a card. */
+export interface ScheduleDraft {
+  pageId: string | null
+  type: CardType
+  routine: RoutineConfig
+  temp: TempConfig
+}
+
+export function ScheduleFields({
+  draft,
+  onChange,
+  withDeck = false,
+  label = 'Schedule',
+}: {
+  draft: ScheduleDraft
+  onChange: (patch: Partial<ScheduleDraft>) => void
+  withDeck?: boolean
+  label?: string
+}) {
+  const patch = onChange
+  const patchRoutine = (p: Partial<RoutineConfig>) => patch({ routine: { ...draft.routine, ...p } })
+  const patchTemp = (p: Partial<TempConfig>) => patch({ temp: { ...draft.temp, ...p } })
+  const [newTime, setNewTime] = useState('12:00')
+  const untilDay = localDay(draft.temp.until)
+
+  return (
+    <>
       {withDeck && <DeckRow pageId={draft.pageId} onPick={pageId => patch({ pageId })} />}
 
-      <div className="cf-label">Schedule</div>
+      <div className="cf-label">{label}</div>
       <div className="cf-types">
         {TYPES.map(t => (
           <button
@@ -237,15 +265,14 @@ export function CardForm({
               value={draft.routine.every}
               onChange={e => patchRoutine({ every: Math.max(1, Number(e.target.value) || 1) })}
             />
-            <select
-              className="cf-mini cf-select"
+            <Select
               value={draft.routine.unit}
-              onChange={e => patchRoutine({ unit: e.target.value as RoutineConfig['unit'] })}
-            >
-              <option value="day">{draft.routine.every === 1 ? 'day' : 'days'}</option>
-              <option value="week">{draft.routine.every === 1 ? 'week' : 'weeks'}</option>
-              <option value="month">{draft.routine.every === 1 ? 'month' : 'months'}</option>
-            </select>
+              onChange={v => patchRoutine({ unit: v as RoutineConfig['unit'] })}
+              options={(['day', 'week', 'month'] as const).map(unit => ({
+                value: unit,
+                label: draft.routine.every === 1 ? unit : unit + 's',
+              }))}
+            />
           </div>
           <div className="cf-seg">
             {(
@@ -358,14 +385,24 @@ export function CardForm({
             <span>min between reviews · archives itself after the date</span>
           </div>
         </div>
-      )}
-    </div>
+      )}    </>
   )
 }
 
 // ---------------------------------------------------------------------------
 // Anchored composer — sits to the right of the text block
 // ---------------------------------------------------------------------------
+
+type Pos = { top: number; left: number }
+
+/** Keep a w×h panel at `p` fully on screen, with a small margin. */
+function clampToViewport(p: Pos, w: number, h: number): Pos {
+  const m = 8
+  return {
+    top: Math.round(Math.max(m, Math.min(p.top, window.innerHeight - h - m))),
+    left: Math.round(Math.max(m, Math.min(p.left, window.innerWidth - w - m))),
+  }
+}
 
 export function CardComposer({
   refs,
@@ -387,26 +424,84 @@ export function CardComposer({
   const [draft, setDraft] = useState<CardDraft>(emptyDraft)
   const [expanded, setExpanded] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null)
+  const [pos, setPos] = useState<Pos | null>(null)
+  const [dragging, setDragging] = useState(false)
+  // Once the panel has been dragged it stays where it was put (kept inside the
+  // viewport) instead of snapping back beside its highlight.
+  const draggedRef = useRef(false)
 
   // Mid-capture the pop-up steps aside: the page is fully interactive and the
   // dot cursor shows; finishing (or cancelling) the highlight brings it back.
   const ghost = expanded && capturing
 
-  // Reposition on any draft change: long card text grows the panel, and a
-  // panel placed while short would push its footer below the viewport.
+  // Place the panel beside its highlight, or keep a dragged panel in view.
   // (The modal variant is centered by CSS instead.)
+  const place = useCallback(() => {
+    const el = panelRef.current
+    if (!el || expanded) return
+    const w = el.offsetWidth
+    const h = el.offsetHeight
+    setPos(prev => {
+      let next: Pos
+      if (draggedRef.current && prev) {
+        next = clampToViewport(prev, w, h)
+      } else {
+        const vw = window.innerWidth
+        const vh = window.innerHeight
+        const left = Math.min(pageRight + 24, vw - w - 16)
+        const top = Math.max(58, Math.min(anchorTop - 20, vh - Math.min(h, vh - 96) - 20))
+        next = { top, left: Math.max(16, left) }
+      }
+      return prev && prev.top === next.top && prev.left === next.left ? prev : next
+    })
+  }, [anchorTop, pageRight, expanded])
+
+  useLayoutEffect(place, [place, refs.length])
+
+  // Re-place whenever the panel changes size, not just when the draft does:
+  // an image in the card loads (and grows the panel) well after the edit that
+  // inserted it, and a panel placed while short would push its footer below
+  // the viewport with nothing to scroll.
   useLayoutEffect(() => {
-    if (expanded) return
+    const el = panelRef.current
+    if (!el || expanded) return
+    const ro = new ResizeObserver(place)
+    ro.observe(el)
+    window.addEventListener('resize', place)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', place)
+    }
+  }, [place, expanded])
+
+  // Drag by the header, so the panel can be moved off text it covers.
+  const startDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (expanded || e.button !== 0 || !pos) return
+    if ((e.target as HTMLElement).closest('button')) return
     const el = panelRef.current
     if (!el) return
-    const width = 344
-    const vw = window.innerWidth
-    const vh = window.innerHeight
-    const left = Math.min(pageRight + 24, vw - width - 16)
-    const top = Math.max(58, Math.min(anchorTop - 20, vh - Math.min(el.offsetHeight, vh - 96) - 20))
-    setPos({ top, left: Math.max(16, left) })
-  }, [anchorTop, pageRight, refs.length, draft, expanded])
+    e.preventDefault()
+    const head = e.currentTarget
+    const dx = e.clientX - pos.left
+    const dy = e.clientY - pos.top
+    head.setPointerCapture(e.pointerId)
+    setDragging(true)
+    const move = (ev: PointerEvent) => {
+      draggedRef.current = true
+      setPos(
+        clampToViewport({ top: ev.clientY - dy, left: ev.clientX - dx }, el.offsetWidth, el.offsetHeight),
+      )
+    }
+    const end = () => {
+      head.removeEventListener('pointermove', move)
+      head.removeEventListener('pointerup', end)
+      head.removeEventListener('pointercancel', end)
+      setDragging(false)
+    }
+    head.addEventListener('pointermove', move)
+    head.addEventListener('pointerup', end)
+    head.addEventListener('pointercancel', end)
+  }
 
   return createPortal(
     <>
@@ -418,7 +513,12 @@ export function CardComposer({
       )}
       <div
         ref={panelRef}
-        className={cx('composer', expanded && 'is-modal', ghost && 'is-ghost')}
+        className={cx(
+          'composer',
+          expanded && 'is-modal',
+          ghost && 'is-ghost',
+          dragging && 'is-dragging',
+        )}
         style={
           expanded
             ? undefined
@@ -427,7 +527,11 @@ export function CardComposer({
               : { top: 0, left: 0, visibility: 'hidden' }
         }
       >
-      <div className="composer-head">
+      <div
+        className="composer-head"
+        onPointerDown={startDrag}
+        title={expanded ? undefined : 'Drag to move'}
+      >
         <span className="composer-title">New card</span>
         <span className="composer-head-btns">
           <button

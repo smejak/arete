@@ -1,6 +1,6 @@
 import { Extension, type Editor, type Range } from '@tiptap/core'
 import type { JSONContent } from '@tiptap/core'
-import { PluginKey } from '@tiptap/pm/state'
+import { PluginKey, TextSelection } from '@tiptap/pm/state'
 import Suggestion, { type SuggestionOptions } from '@tiptap/suggestion'
 import {
   Type,
@@ -16,11 +16,13 @@ import {
   Lightbulb,
   Sigma,
   Radical,
+  SignalHigh,
   SquareCode,
   Superscript,
   Table,
   Grid2x2,
   CircleDashed,
+  CalendarClock,
   Mic,
   AudioLines,
   FileCode2,
@@ -287,8 +289,14 @@ const ALL_ITEMS: SlashItem[] = [
     section: 'Blocks',
     // No focus: the block's own controls take over, and refocusing the page
     // here would fight them.
-    run: (editor, range) =>
-      insertBlock(editor, range, { type: 'audioBlock', attrs: {} }, undefined, false),
+    run: (editor, range) => {
+      insertBlock(editor, range, { type: 'audioBlock', attrs: {} }, undefined, false)
+      // Park the caret after the atom: left node-selected, the next keystroke
+      // would replace the recorder instead of typing below it.
+      editor.commands.setTextSelection(
+        Math.min(editor.state.selection.to + 1, editor.state.doc.content.size),
+      )
+    },
   },
   {
     id: 'audio',
@@ -338,6 +346,35 @@ const ALL_ITEMS: SlashItem[] = [
     },
   },
   {
+    id: 'planner',
+    title: 'Daily planner',
+    description: 'Plan the day in half-hour blocks',
+    icon: CalendarClock,
+    keywords: ['day', 'calendar', 'schedule', 'timeline', 'agenda', 'time', 'blocking', 'plan'],
+    section: 'Blocks',
+    run: (editor, range) => {
+      editor.chain().focus().deleteRange(range).run()
+      const { $from } = editor.state.selection
+      // A day can't sit inside one of its own blocks: from inside a time
+      // block, the new planner goes after the one holding it.
+      let host = -1
+      for (let d = $from.depth; d > 0; d--) if ($from.node(d).type.name === 'planner') host = d
+      const replace =
+        host === -1 && $from.depth === 1 && $from.parent.type.name === 'paragraph' && $from.parent.content.size === 0
+      const from = host !== -1 ? $from.after(host) : replace ? $from.before() : $from.after()
+      const to = replace ? $from.after() : from
+      editor
+        .chain()
+        .insertContentAt({ from, to }, { type: 'planner' })
+        .command(({ tr }) => {
+          // Caret below the day, not inside it: blocks are drawn, not typed.
+          tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(from + 2, tr.doc.content.size)), 1))
+          return true
+        })
+        .run()
+    },
+  },
+  {
     id: 'footnote',
     title: 'Footnote',
     description: 'A small note in the margin',
@@ -377,6 +414,21 @@ const ALL_ITEMS: SlashItem[] = [
     section: 'Blocks',
     run: (editor, range) =>
       editor.chain().focus().deleteRange(range).insertContent({ type: 'mathInline', attrs: { latex: '' } }).run(),
+  },
+  {
+    id: 'priority',
+    title: 'Priority',
+    description: 'Five bars in the line, set by a click',
+    icon: SignalHigh,
+    keywords: ['bars', 'level', 'importance', 'urgency', 'rank', 'rating', 'signal'],
+    section: 'Blocks',
+    run: (editor, range) =>
+      editor
+        .chain()
+        .focus()
+        .deleteRange(range)
+        .insertContent({ type: 'priority', attrs: { value: 0 } })
+        .run(),
   },
   {
     id: 'page',
@@ -471,6 +523,7 @@ export const CARD_SLASH_EXCLUDE: ReadonlySet<string> = new Set([
   'link-page',
   'ref-block',
   'copy-block',
+  'planner',
 ])
 
 export function filterSlashItems(query: string, exclude?: ReadonlySet<string>): SlashItem[] {

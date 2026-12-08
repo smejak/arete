@@ -58,14 +58,12 @@ export function CardTextEditor({
 
 /** Read-only renderer for a card side (review screen, previews). */
 export function CardSide({ markdown, className }: { markdown: string; className?: string }) {
-  const editor = useEditor(
-    {
-      extensions: buildCardExtensions(''),
-      content: markdownToDoc(markdown, noLinks).content,
-      editable: false,
-    },
-    [markdown],
-  )
+  // Memoized: useEditor evaluates its options argument on EVERY render, so
+  // without these a list of CardSides re-parsed markdown and rebuilt the full
+  // extension array per item per parent render.
+  const extensions = useMemo(() => buildCardExtensions(''), [])
+  const content = useMemo(() => markdownToDoc(markdown, noLinks).content, [markdown])
+  const editor = useEditor({ extensions, content, editable: false }, [markdown])
   return (
     <div className={cx('card-side', className)}>
       <EditorContent editor={editor} />

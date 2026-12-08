@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   CalendarClock,
   ExternalLink,
+  Flag,
+  Focus,
   GraduationCap,
   Quote,
   Repeat,
@@ -10,12 +12,13 @@ import {
 import { useStore } from '../store/store'
 import { useSrsStore } from '../store/srs-store'
 import { useClock } from '../store/clock'
-import { dueAt, isDue, previewIntervals, scheduleLabel, localDay } from '../lib/srs'
+import { dueAt, isDue, previewIntervals, reviewOrder, scheduleLabel, localDay } from '../lib/srs'
 import { refText } from '../lib/refs'
 import { cx } from '../lib/util'
 import { PageIcon, iconText } from '../lib/icon'
 import type { SrsCard } from '../store/types'
 import { CardSide } from './CardTextEditor'
+import { Select } from './Select'
 
 const TYPE_ICON = { standard: Repeat, routine: CalendarClock, temp: Timer } as const
 const TYPE_LABEL = { standard: 'Spaced', routine: 'Routine', temp: 'Temporary' } as const
@@ -38,7 +41,10 @@ function fmtNextDue(ts: number): string {
 export function ReviewView() {
   const cards = useSrsStore(s => s.cards)
   const logs = useSrsStore(s => s.logs)
+  const mutedDecks = useSrsStore(s => s.mutedDecks)
+  const newestRoutineFirst = useSrsStore(s => s.newestRoutineFirst)
   const reviewCard = useSrsStore(s => s.reviewCard)
+  const setDifficult = useSrsStore(s => s.setDifficult)
   const sweep = useSrsStore(s => s.sweep)
   const pages = useStore(s => s.pages)
   const nowTick = useClock(s => s.nowTick)
@@ -51,24 +57,42 @@ export function ReviewView() {
   const [showRefs, setShowRefs] = useState(false)
   /** Review scope: everything, unfiled cards, or one page's deck. */
   const [deckFilter, setDeckFilter] = useState<'all' | 'unfiled' | string>('all')
+  /** Focus mode: hide the daily (routine + temporary) cards for this visit,
+   *  leaving only spaced repetition. Deliberately not persisted. */
+  const [focus, setFocus] = useState(false)
+  /** Set difficult-flagged cards aside for this visit. Also not persisted. */
+  const [skipDifficult, setSkipDifficult] = useState(false)
+  const inFocus = (c: SrsCard) => (!focus || c.type === 'standard') && (!skipDifficult || !c.difficult)
   const shownAt = useRef(Date.now())
 
   useEffect(() => {
     sweep()
   }, [sweep])
 
-  // Due counts per deck over the UNFILTERED due set — feeds the dropdown.
-  const dueByDeck = useMemo(() => {
+  // Due counts per deck over the deck-unfiltered due set — feeds the dropdown.
+  // Also counts due daily and difficult cards anywhere, which decides whether
+  // each filter is offered, and how many the active filters are holding back.
+  const { dueByDeck, dailyDue, difficultDue, hiddenDue } = useMemo(() => {
     const now = new Date()
     const counts = new Map<string, number>()
+    let daily = 0
+    let difficult = 0
+    let hidden = 0
     for (const c of Object.values(cards)) {
       if (!isDue(c, now)) continue
+      if (c.pageId && mutedDecks[c.pageId]) continue
+      if (c.type !== 'standard') daily++
+      if (c.difficult) difficult++
+      if (!inFocus(c)) {
+        hidden++
+        continue
+      }
       const key = c.pageId ?? 'unfiled'
       counts.set(key, (counts.get(key) ?? 0) + 1)
     }
-    return counts
+    return { dueByDeck: counts, dailyDue: daily, difficultDue: difficult, hiddenDue: hidden }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cards, nowTick, session])
+  }, [cards, mutedDecks, nowTick, session, focus, skipDifficult])
 
   // A filtered deck whose page disappears falls back to all cards.
   useEffect(() => {
@@ -82,10 +106,12 @@ export function ReviewView() {
     const now = new Date()
     return Object.values(cards)
       .filter(c => isDue(c, now))
+      .filter(c => !(c.pageId && mutedDecks[c.pageId]))
       .filter(inDeck)
-      .sort((a, b) => (dueAt(a, now) ?? 0) - (dueAt(b, now) ?? 0))
+      .filter(inFocus)
+      .sort(reviewOrder(now, newestRoutineFirst))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cards, nowTick, session, deckFilter])
+  }, [cards, mutedDecks, newestRoutineFirst, nowTick, session, deckFilter, focus, skipDifficult])
 
   const deckOptions = useMemo(() => {
     const total = [...dueByDeck.values()].reduce((a, b) => a + b, 0)
@@ -106,18 +132,51 @@ export function ReviewView() {
   }, [dueByDeck, pages, deckFilter])
 
   const deckSelect = deckOptions.length > 1 && (
-    <select
-      className="cf-mini cf-select review-deck-filter"
-      value={deckFilter}
-      onChange={e => setDeckFilter(e.target.value)}
+    <Select
+      className="review-deck-filter"
       title="Review one deck"
+      value={deckFilter}
+      onChange={setDeckFilter}
+      options={deckOptions.map(o => ({ value: o.id, label: o.label }))}
+    />
+  )
+
+  // Offered while there are daily cards to hide; kept while on so it can be undone.
+  const focusToggle = (focus || dailyDue > 0) && (
+    <button
+      type="button"
+      className={cx('review-focus', focus && 'is-on')}
+      aria-pressed={focus}
+      title={focus ? `Show daily cards again (${dailyDue} due)` : 'Hide daily cards — spaced repetition only'}
+      onClick={() => setFocus(f => !f)}
     >
-      {deckOptions.map(o => (
-        <option key={o.id} value={o.id}>
-          {o.label}
-        </option>
-      ))}
-    </select>
+      <Focus size={13} strokeWidth={1.9} />
+      Focus
+    </button>
+  )
+
+  // Same rule: offered while a difficult card is due, kept while on.
+  const difficultToggle = (skipDifficult || difficultDue > 0) && (
+    <button
+      type="button"
+      className={cx('review-focus', 'is-icon', skipDifficult && 'is-on')}
+      aria-pressed={skipDifficult}
+      aria-label="Skip difficult cards"
+      title={
+        skipDifficult
+          ? `Show difficult cards again (${difficultDue} due)`
+          : 'Set cards flagged difficult aside'
+      }
+      onClick={() => setSkipDifficult(on => !on)}
+    >
+      <Flag size={13} strokeWidth={1.9} />
+    </button>
+  )
+  const filters = (focusToggle || difficultToggle) && (
+    <>
+      {focusToggle}
+      {difficultToggle}
+    </>
   )
 
   const current: SrsCard | undefined = queue[0]
@@ -127,6 +186,10 @@ export function ReviewView() {
     setShowRefs(false)
     shownAt.current = Date.now()
   }, [current?.id, session])
+
+  const toggleDifficult = () => {
+    if (current) setDifficult([current.id], !current.difficult)
+  }
 
   const rate = (r: 1 | 2 | 3 | 4) => {
     if (!current) return
@@ -140,7 +203,10 @@ export function ReviewView() {
       const tag = (e.target as HTMLElement | null)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA') return
       if (!current) return
-      if (!revealed && (e.key === ' ' || e.key === 'Enter')) {
+      if (e.key === 'd' || e.key === 'D') {
+        e.preventDefault()
+        toggleDifficult()
+      } else if (!revealed && (e.key === ' ' || e.key === 'Enter')) {
         e.preventDefault()
         setRevealed(true)
       } else if (revealed) {
@@ -159,7 +225,7 @@ export function ReviewView() {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.id, revealed, session])
+  }, [current?.id, current?.difficult, revealed, session])
 
   const reviewedToday = useMemo(() => {
     const today = localDay(Date.now())
@@ -175,18 +241,24 @@ export function ReviewView() {
     const now = Date.now()
     let min: number | null = null
     for (const c of Object.values(cards)) {
-      if (!inDeck(c)) continue
+      if (!inDeck(c) || !inFocus(c)) continue
+      if (c.pageId && mutedDecks[c.pageId]) continue
       const d = dueAt(c, new Date(now))
       if (d !== null && d > now && (min === null || d < min)) min = d
     }
     return min
-  }, [cards, nowTick, session, deckFilter]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [cards, mutedDecks, nowTick, session, deckFilter, focus, skipDifficult]) // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!current) {
     return (
       <div className="view-scroll">
         <div className="review-wrap">
-          {deckSelect && <div className="review-meta">{deckSelect}</div>}
+          {(deckSelect || filters) && (
+            <div className="review-meta">
+              {deckSelect}
+              {filters}
+            </div>
+          )}
           <div className="review-empty">
             <GraduationCap size={28} strokeWidth={1.4} />
             <div className="review-empty-title">
@@ -194,7 +266,18 @@ export function ReviewView() {
             </div>
             <div className="review-empty-sub">
               {session > 0 && <>You reviewed {session} card{session === 1 ? '' : 's'}. </>}
-              {nextDue ? <>Next card {fmtNextDue(nextDue)}.</> : 'Highlight text in any page to make your first card.'}
+              {hiddenDue > 0 && (
+                <>
+                  {hiddenDue}{' '}
+                  {focus && !skipDifficult ? 'daily ' : skipDifficult && !focus ? 'difficult ' : ''}
+                  card{hiddenDue === 1 ? '' : 's'} still due, set aside for now.{' '}
+                </>
+              )}
+              {nextDue ? (
+                <>Next card {fmtNextDue(nextDue)}.</>
+              ) : (
+                hiddenDue === 0 && 'Highlight text in any page to make your first card.'
+              )}
             </div>
           </div>
         </div>
@@ -217,6 +300,7 @@ export function ReviewView() {
             {queue.length} due · {reviewedToday} reviewed today
           </span>
           {deckSelect}
+          {filters}
         </div>
 
         <div className="review-card">
@@ -227,6 +311,16 @@ export function ReviewView() {
             </span>
             <span className="review-schedule">{scheduleLabel(current)}</span>
             {progress && <span className="review-progress">{progress}</span>}
+            <button
+              type="button"
+              className={cx('review-flag', current.difficult && 'is-on')}
+              aria-pressed={!!current.difficult}
+              title={current.difficult ? 'Unflag — no longer difficult (D)' : 'Flag as difficult (D)'}
+              onClick={toggleDifficult}
+            >
+              <Flag size={12} strokeWidth={1.9} />
+              {current.difficult ? 'Difficult' : 'Flag'}
+            </button>
             {deck && (
               <button type="button" className="review-deck" onClick={() => openPage(deck.id)}>
                 <PageIcon icon={deck.icon} size={12} strokeWidth={1.8} />

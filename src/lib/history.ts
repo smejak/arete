@@ -1,5 +1,6 @@
 import type { JSONContent } from '@tiptap/core'
 import type { CardType, Page, SrsCard } from '../store/types'
+import { parseUntrustedJson } from './safe-json'
 
 /**
  * Version history, modeled on aim's plan-map log but linear: immutable dated
@@ -8,8 +9,8 @@ import type { CardType, Page, SrsCard } from '../store/types'
  * page-autosave path never rewrites history blobs.
  */
 
-export type PageCause = 'create' | 'idle' | 'card' | 'interval' | 'switch' | 'restore' | 'pre-restore'
-export type CardCause = 'create' | 'edit' | 'archive' | 'unarchive' | 'restore'
+export type PageCause = 'create' | 'idle' | 'card' | 'interval' | 'switch' | 'manual' | 'restore' | 'pre-restore'
+export type CardCause = 'create' | 'edit' | 'archive' | 'unarchive' | 'deactivate' | 'reactivate' | 'restore'
 
 export interface PageVersion {
   id: string
@@ -26,7 +27,8 @@ export interface CardVersion {
   cause: CardCause
   front: string
   back: string
-  tags: string[]
+  /** Deprecated card tags — present only on versions recorded before 0.0.8. */
+  tags?: string[]
   type: CardType
   schedule: string
 }
@@ -40,6 +42,8 @@ export type KbEventKind =
   | 'card-edit'
   | 'card-archive'
   | 'card-unarchive'
+  | 'card-deactivate'
+  | 'card-reactivate'
   | 'card-delete'
 
 export interface KbEvent {
@@ -95,7 +99,16 @@ try {
   }
   for (const k of stale) {
     const v = localStorage.getItem(k)
-    if (v != null) mem.set(k, v)
+    // Validate once here: dumpHistory splices these strings into the vault
+    // file verbatim, so one corrupt legacy value must not poison the blob.
+    if (v != null) {
+      try {
+        JSON.parse(v)
+        mem.set(k, v)
+      } catch {
+        /* drop the corrupt entry */
+      }
+    }
     localStorage.removeItem(k)
   }
 } catch {
@@ -162,23 +175,25 @@ export function recordPageVersion(page: Page, cause: PageCause): boolean {
 }
 
 export function dropPageHistory(pageId: string) {
-  mem.delete(PAGE_KEY(pageId))
+  if (mem.delete(PAGE_KEY(pageId))) bump()
 }
 
 // -- vault mirror (whole history ⇄ .arete/history.json) ----------------------
 
 /** Serialize every history entry (pages, cards, events) into one JSON blob for
- * the vault file. */
+ * the vault file. Every value in `mem` is already a JSON string (write() and
+ * restoreHistory() both produce one), so the blob is assembled by splicing
+ * them in raw — no parse/re-stringify of up to 80 full doc snapshots per page.
+ * Cached against the version counter: the sync loop calls this every pass,
+ * and most passes change no history at all. */
+let dumpCache: { v: number; json: string } | null = null
 export function dumpHistory(): string {
-  const dump: Record<string, unknown> = {}
-  for (const [key, raw] of mem) {
-    try {
-      dump[key] = JSON.parse(raw)
-    } catch {
-      /* skip */
-    }
-  }
-  return JSON.stringify(dump)
+  if (dumpCache && dumpCache.v === counter) return dumpCache.json
+  const parts: string[] = []
+  for (const [key, raw] of mem) parts.push(JSON.stringify(key) + ':' + raw)
+  const json = '{' + parts.join(',') + '}'
+  dumpCache = { v: counter, json }
+  return json
 }
 
 /** Replace the in-memory history with a vault dump. Falsy input is a no-op;
@@ -186,7 +201,7 @@ export function dumpHistory(): string {
 export function restoreHistory(json: string | null) {
   if (!json) return
   try {
-    const dump = JSON.parse(json) as Record<string, unknown>
+    const dump = parseUntrustedJson<Record<string, unknown>>(json)
     mem.clear()
     for (const [key, value] of Object.entries(dump)) {
       mem.set(key, JSON.stringify(value))
@@ -212,8 +227,7 @@ export function recordCardVersion(card: SrsCard, cause: CardCause, schedule: str
     last.front === card.front &&
     last.back === card.back &&
     last.type === card.type &&
-    last.schedule === schedule &&
-    JSON.stringify(last.tags) === JSON.stringify(card.tags)
+    last.schedule === schedule
   ) {
     return
   }
@@ -223,7 +237,6 @@ export function recordCardVersion(card: SrsCard, cause: CardCause, schedule: str
     cause,
     front: card.front,
     back: card.back,
-    tags: [...card.tags],
     type: card.type,
     schedule,
   })

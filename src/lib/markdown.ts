@@ -1,6 +1,8 @@
 import type { JSONContent } from '@tiptap/core'
 import type { Page } from '../store/types'
+import { clampPriority } from './priority'
 import { parseProgressJSON, progressToJSON, sanitizeProgress } from './progress'
+import { PLANNER_FENCE, parsePlannerJSON, plannerToJSON, sanitizeSpan } from './planner'
 // From `audio`, not `media`: media imports `sanitizeFilename` from this file,
 // and the pair would be a cycle. `audio` is a leaf.
 import { isAudioName } from './audio'
@@ -51,6 +53,7 @@ function escapeDollars(text: string): string {
 function inlineToMd(node: JSONContent, resolve: TitleResolver): string {
   if (node.type === 'hardBreak') return '  \n'
   if (node.type === 'mathInline') return `$${((node.attrs?.latex as string) ?? '').trim()}$`
+  if (node.type === 'priority') return `{{priority:${clampPriority(node.attrs?.value)}}}`
   if (node.type === 'footnote') return `^[${escFootnote((node.attrs?.md as string) ?? '')}]`
   if (node.type === 'pageMention') {
     const title = node.attrs?.pageId ? resolve(node.attrs.pageId as string) : null
@@ -164,7 +167,7 @@ function blockBody(node: JSONContent, resolve: TitleResolver): string | null {
         .map(child => blockToMd(child, resolve))
         .filter((b): b is string => b !== null)
         .join('\n\n')
-      const body = inner ? inner.split('\n').map(l => ('> ' + l).trimEnd()) : []
+      const body = inner ? inner.split('\n').map(l => (l ? '> ' + l : '>')) : []
       return [head, ...body].join('\n')
     }
     case 'toggle': {
@@ -177,11 +180,16 @@ function blockBody(node: JSONContent, resolve: TitleResolver): string | null {
         .map(child => blockToMd(child, resolve))
         .filter((b): b is string => b !== null)
         .join('\n\n')
-      const body = inner ? inner.split('\n').map(l => ('> ' + l).trimEnd()) : []
+      const body = inner ? inner.split('\n').map(l => (l ? '> ' + l : '>')) : []
       return [head, ...body].join('\n')
     }
-    case 'codeBlock':
-      return '```\n' + ((node.content ?? []).map(c => c.text ?? '').join('') || '') + '\n```'
+    case 'codeBlock': {
+      // An empty block writes as an adjacent fence pair — no blank line
+      // between, so the parser sees zero content lines rather than one
+      // empty one (the shape that used to parse into an invalid doc).
+      const codeText = (node.content ?? []).map(c => c.text ?? '').join('')
+      return codeText ? '```\n' + codeText + '\n```' : '```\n```'
+    }
     case 'table': {
       // GFM pipe table. Cells live on one line: `|` escapes to `\|`, paragraph
       // breaks become `<br>`, any other block content degrades to its text.
@@ -215,9 +223,33 @@ function blockBody(node: JSONContent, resolve: TitleResolver): string | null {
       // Structured, not prose: a fenced block keeps the payload out of the
       // reading flow and renders as an inert code block anywhere else.
       return '```arete-progress\n' + progressToJSON(sanitizeProgress(node.attrs)) + '\n```'
+    case 'planner':
+      // One line of JSON; each time block's content rides along as markdown,
+      // written by this same serializer (so tags, footnotes, cards survive).
+      return (
+        '```' + PLANNER_FENCE + '\n' +
+        plannerToJSON(
+          (node.content ?? []).map(ev => ({
+            ...sanitizeSpan(ev.attrs?.start, ev.attrs?.end),
+            md: (ev.content ?? [])
+              .map(child => blockToMd(child, resolve))
+              .filter((b): b is string => b !== null)
+              .join('\n\n')
+              .replace(/\n+$/, ''),
+          })),
+        ) +
+        '\n```'
+      )
     case 'mathBlock':
       return `$$\n${node.attrs?.latex ?? ''}\n$$`
-    case 'pageLink': {
+    case 'pageLink':
+    case 'databaseBlock': {
+      // Both are a page reference, written the wiki way; an inline database
+      // is its page's embed. The reader tells them apart by the target: a
+      // link whose page carries `arete-db` comes back as a databaseBlock
+      // (see retypeDatabaseLinks in vault.ts). Before this case existed the
+      // block wrote NOTHING, so every page with an inline table lost it on
+      // the next launch — the store is replaced from disk at boot.
       const id = node.attrs?.pageId as string | null
       const title = id ? resolve(id) : null
       const target = title ?? 'arete:' + (id ?? '?')
@@ -336,7 +368,16 @@ function withMark(nodes: JSONContent[], mark: Mark): JSONContent[] {
 interface InlinePattern {
   re: RegExp
   handle: (m: RegExpExecArray, resolve: LinkResolver) => JSONContent[]
+  /** Sticky twin of `re`, for a pattern with a lookbehind: its answer at the
+   * start of the unparsed text can change as the text before it is consumed. */
+  atStart?: RegExp
 }
+
+// Bounded so an unclosed bracket costs a fixed scan: unbounded, each `[` in a
+// long line walked to the end of it, which froze the app on a big enough file.
+const WIKILINK_RE = /\[\[([^\]]{1,2000})\]\]/
+const LINK_RE = /\[([^\]]{0,2000})\]\(([^)\s]+)\)/
+const ITALIC_RE = /(?<![*\w])\*([^*\n]+)\*(?!\*)/
 
 const INLINE_PATTERNS: InlinePattern[] = [
   {
@@ -356,6 +397,11 @@ const INLINE_PATTERNS: InlinePattern[] = [
     ],
   },
   {
+    // {{priority:3}} — inline priority bars.
+    re: /\{\{priority:(\d+)\}\}/,
+    handle: m => [{ type: 'priority', attrs: { value: clampPriority(m[1]) } }],
+  },
+  {
     // \$ — a literal dollar (what the serializer emits so prose like
     // \$AAPL\$ never parses as math).
     re: /\\\$/,
@@ -366,7 +412,7 @@ const INLINE_PATTERNS: InlinePattern[] = [
     handle: m => [{ type: 'mathInline', attrs: { latex: m[1] } }],
   },
   {
-    re: /\[\[([^\]]+)\]\]/,
+    re: WIKILINK_RE,
     handle: (m, r) => {
       const id = resolveWikiTarget(m[1], r)
       return id
@@ -399,12 +445,13 @@ const INLINE_PATTERNS: InlinePattern[] = [
     handle: (m, r) => withMark(parseInline(m[1], r), { type: 'highlight' }),
   },
   {
-    re: /\[([^\]]*)\]\(([^)\s]+)\)/,
+    re: LINK_RE,
     handle: (m, r) =>
       withMark(parseInline(m[1] || m[2], r), { type: 'link', attrs: { href: m[2] } }),
   },
   {
-    re: /(?<![*\w])\*([^*\n]+)\*(?!\*)/,
+    re: ITALIC_RE,
+    atStart: new RegExp(ITALIC_RE.source, 'y'),
     handle: (m, r) => withMark(parseInline(m[1], r), { type: 'italic' }),
   },
 ]
@@ -415,24 +462,46 @@ export function resolveWikiTarget(target: string, resolve: LinkResolver): string
   return resolve(clean)
 }
 
+/**
+ * Scans for the earliest match of any pattern, again after each token. Each
+ * pattern's next match is remembered rather than searched for per token (that
+ * was quadratic: a pattern absent from a long line rescanned all of it every
+ * time). A remembered match stays right while it lies ahead of the cursor,
+ * since the search would land on it again, and a pattern with no match ahead
+ * has none later. A lookbehind is the one exception, handled by `atStart`.
+ */
 export function parseInline(text: string, resolve: LinkResolver): JSONContent[] {
   const out: JSONContent[] = []
-  let rest = text
-  while (rest.length) {
-    let earliest: { index: number; match: RegExpExecArray; pattern: InlinePattern } | null = null
-    for (const pattern of INLINE_PATTERNS) {
-      const m = pattern.re.exec(rest)
-      if (m && (earliest === null || m.index < earliest.index)) {
-        earliest = { index: m.index, match: m, pattern }
+  // undefined = not searched yet, null = no match in the rest of the text.
+  const next: ({ at: number; match: RegExpExecArray } | null | undefined)[] = INLINE_PATTERNS.map(
+    () => undefined,
+  )
+  let pos = 0
+  while (pos < text.length) {
+    const rest = text.slice(pos)
+    let earliest: { at: number; match: RegExpExecArray; pattern: InlinePattern } | null = null
+    INLINE_PATTERNS.forEach((pattern, i) => {
+      let hit = next[i]
+      if (hit === undefined || (hit && hit.at < pos)) {
+        const m = pattern.re.exec(rest)
+        hit = m ? { at: pos + m.index, match: m } : null
+      } else if (pattern.atStart) {
+        pattern.atStart.lastIndex = 0
+        const m = pattern.atStart.exec(rest)
+        if (m) hit = { at: pos, match: m }
       }
-    }
-    if (!earliest) {
+      next[i] = hit
+      if (hit && (earliest === null || hit.at < earliest.at)) earliest = { ...hit, pattern }
+    })
+    // Assigned inside the closure above, which TypeScript does not follow.
+    const found = earliest as { at: number; match: RegExpExecArray; pattern: InlinePattern } | null
+    if (!found) {
       out.push(t(rest))
       break
     }
-    if (earliest.index > 0) out.push(t(rest.slice(0, earliest.index)))
-    out.push(...earliest.pattern.handle(earliest.match, resolve))
-    rest = rest.slice(earliest.index + earliest.match[0].length)
+    if (found.at > pos) out.push(t(text.slice(pos, found.at)))
+    out.push(...found.pattern.handle(found.match, resolve))
+    pos = found.at + found.match[0].length
   }
   return out.filter(n => n.type !== 'text' || (n.text && n.text.length))
 }
@@ -626,7 +695,27 @@ export function markdownToDoc(md: string, resolve: LinkResolver): ParsedMarkdown
 
   const blocks = parseBlocks(lines.slice(i), resolve)
   if (!blocks.length) blocks.push({ type: 'paragraph' })
-  return { meta, content: { type: 'doc', content: blocks } }
+  return { meta, content: pruneEmptyText({ type: 'doc', content: blocks }) }
+}
+
+/**
+ * Belt and braces behind the parser: drop any text node with empty text.
+ * ProseMirror rejects them outright, and TipTap answers a single one — however
+ * deep in the doc — by silently swapping in an EMPTY document. A page that
+ * fails this way looks wiped on every launch (the store copy is replaced from
+ * disk at boot), and the first keystroke into the blank editor makes the loss
+ * real. No legitimate parse ever needs an empty text node, so stripping them
+ * here keeps every markdownToDoc consumer safe regardless of which block
+ * handler produced them.
+ */
+function pruneEmptyText(node: JSONContent): JSONContent {
+  if (!node.content) return node
+  return {
+    ...node,
+    content: node.content
+      .filter(c => !(c.type === 'text' && !(c.text && c.text.length)))
+      .map(pruneEmptyText),
+  }
 }
 
 /** Parse a run of markdown lines into blocks. Recurses into toggle bodies. */
@@ -657,8 +746,26 @@ function parseBlocks(lines: string[], resolve: LinkResolver): JSONContent[] {
     return pushed(...added)
   }) as typeof blocks.push
 
+  // Empty paragraphs are the gaps people leave between lines on purpose. The
+  // writer joins blocks with one blank line, so each empty paragraph adds two
+  // more: 2n+1 blank lines between blocks (2n at the top) mean n of them.
+  // Hand-written markdown's single blank lines (and the odd double) read as
+  // plain separators, as before.
+  let blanks = 0
   while (i < lines.length) {
     const line = lines[i]
+
+    if (!line.trim()) {
+      flushList()
+      blanks++
+      i++
+      continue
+    }
+    if (blanks) {
+      const gaps = Math.floor((blanks - (blocks.length ? 1 : 0)) / 2)
+      for (let g = 0; g < gaps; g++) blocks.push(p([]))
+      blanks = 0
+    }
 
     const meta = BLOCK_META_RE.exec(line)
     if (meta) {
@@ -684,11 +791,6 @@ function parseBlocks(lines: string[], resolve: LinkResolver): JSONContent[] {
     }
     flushList()
 
-    if (!line.trim()) {
-      i++
-      continue
-    }
-
     if (line.startsWith('```')) {
       const info = line.slice(3).trim().toLowerCase()
       const code: string[] = []
@@ -698,6 +800,25 @@ function parseBlocks(lines: string[], resolve: LinkResolver): JSONContent[] {
         i++
       }
       i++
+      if (info === PLANNER_FENCE) {
+        const events = parsePlannerJSON(code.join('\n'))
+        if (events) {
+          blocks.push({
+            type: 'planner',
+            content: events.length
+              ? events.map(ev => {
+                  const body = parseBlocks(ev.md.split('\n'), resolve)
+                  return {
+                    type: 'plannerEvent',
+                    attrs: { start: ev.start, end: ev.end },
+                    content: body.length ? body : [p([])],
+                  }
+                })
+              : undefined,
+          })
+          continue
+        }
+      }
       if (info === PROGRESS_FENCE) {
         const data = parseProgressJSON(code.join('\n'))
         // Unparseable payload falls through to a code block: a hand-edit that
@@ -707,9 +828,15 @@ function parseBlocks(lines: string[], resolve: LinkResolver): JSONContent[] {
           continue
         }
       }
+      // Guard on the joined TEXT, not the line count: an empty code block
+      // serializes as fence/blank/fence, so `code` holds one empty string —
+      // and a text node with '' is invalid ProseMirror. TipTap's response to
+      // one anywhere in a doc is to fall back to an EMPTY document, which
+      // blanked a whole page on every launch until this guard existed.
+      const codeText = code.join('\n')
       blocks.push({
         type: 'codeBlock',
-        content: code.length ? [t(code.join('\n'))] : undefined,
+        content: codeText ? [t(codeText)] : undefined,
       })
       continue
     }
@@ -850,18 +977,33 @@ function parseBlocks(lines: string[], resolve: LinkResolver): JSONContent[] {
       continue
     }
 
-    // Plain paragraph: join soft-wrapped lines.
+    // Plain paragraph: join soft-wrapped lines. A line ending in two spaces is
+    // a hard break (Shift+Enter), and the line after it belongs to the
+    // paragraph even when it is nothing but another break.
     const para: string[] = [line]
     i++
     while (
       i < lines.length &&
-      lines[i].trim() &&
-      !/^(\s*([-*+]|\d+\.)\s|#{1,6}\s|```|\$\$|>|!\[|\||(!?)\[\[[^\]]+\]\]\s*$|(-{3,})\s*$)/.test(lines[i])
+      (lines[i].trim()
+        ? !/^(\s*([-*+]|\d+\.)\s|#{1,6}\s|```|\$\$|>|!\[|\||(!?)\[\[[^\]]+\]\]\s*$|(-{3,})\s*$)/.test(lines[i])
+        : lines[i] !== '' && para[para.length - 1].endsWith('  '))
     ) {
       para.push(lines[i])
       i++
     }
-    blocks.push(p(parseInline(para.join(' '), resolve)))
+    const content: JSONContent[] = []
+    let soft: string[] = []
+    for (const l of para) {
+      if (!l.endsWith('  ')) {
+        soft.push(l)
+        continue
+      }
+      soft.push(l.slice(0, -2))
+      content.push(...parseInline(soft.join(' '), resolve), { type: 'hardBreak' })
+      soft = []
+    }
+    if (soft.length) content.push(...parseInline(soft.join(' '), resolve))
+    blocks.push(p(content))
   }
   flushList()
   return blocks

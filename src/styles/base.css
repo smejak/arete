@@ -154,6 +154,16 @@ textarea {
   border-radius: 4px;
 }
 
+/* Text fields announce focus with their caret and their container (the
+   card-editor pattern: a flush accent border via :focus-within). The offset
+   ring belongs to buttons and other jump targets — on an input it reads as
+   a box drawn around a box. */
+input:focus-visible,
+textarea:focus-visible,
+[contenteditable='true']:focus-visible {
+  outline: none;
+}
+
 /* -------------------------------- app shell ------------------------------ */
 
 .app {

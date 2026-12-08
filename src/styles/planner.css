@@ -1,0 +1,281 @@
+/* ---------------------------------------------------------------------------
+   Daily planner
+   One day as a quiet grid: a hairline every hour, a fainter one every half
+   hour, hour numbers in the gutter. Time blocks are spruce washes with a
+   solid left edge; everything that manipulates them (edge handles, the ×,
+   the time) stays out of sight until the block is hovered or picked up.
+
+   Geometry comes from node decorations as unitless CSS variables
+   (--s/--e minutes, --col/--cols overlap columns). --ppm and --pad must
+   match PX_PER_MIN and PLANNER_PAD in lib/planner.ts.
+--------------------------------------------------------------------------- */
+
+.planner {
+  --ppm: 0.8px;
+  --pad: 10px;
+  --gutter: 54px;
+  position: relative;
+  height: calc(1440 * var(--ppm) + 2 * var(--pad));
+  margin: 10px 0;
+  border-radius: 10px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.planner.ProseMirror-selectednode {
+  background: color-mix(in srgb, var(--glow) 40%, transparent);
+}
+
+.planner-hours {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--gutter);
+  pointer-events: none;
+}
+
+.planner-hours span {
+  position: absolute;
+  right: 12px;
+  transform: translateY(-50%);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.planner-events {
+  position: absolute;
+  top: var(--pad);
+  left: var(--gutter);
+  right: 0;
+  height: calc(1440 * var(--ppm));
+  border-top: 1px solid var(--border);
+  background-image:
+    linear-gradient(to bottom, transparent calc(60 * var(--ppm) - 1px), var(--border) 0),
+    linear-gradient(to bottom, transparent calc(30 * var(--ppm) - 1px), color-mix(in srgb, var(--border) 45%, transparent) 0);
+  background-size:
+    100% calc(60 * var(--ppm)),
+    100% calc(30 * var(--ppm));
+  cursor: default;
+  outline: none;
+}
+
+/* -- a time block --------------------------------------------------------- */
+
+.planner-event {
+  position: absolute;
+  top: calc(var(--s, 540) * var(--ppm) + 1px);
+  height: calc((var(--e, 600) - var(--s, 540)) * var(--ppm) - 2px);
+  left: calc(100% * var(--col, 0) / var(--cols, 1));
+  width: calc(100% / var(--cols, 1) - 3px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 13%, var(--bg));
+  box-shadow: inset 3px 0 0 var(--accent);
+  cursor: grab;
+  transition:
+    top 90ms ease,
+    height 90ms ease,
+    left 90ms ease,
+    width 90ms ease,
+    box-shadow 120ms ease,
+    background 120ms ease;
+}
+
+/* Until the layout decoration lands, a block has no place to be drawn. */
+.planner-event:not(.pe-laid) {
+  visibility: hidden;
+}
+
+.planner.is-dragging,
+.planner.is-dragging * {
+  cursor: grabbing !important;
+}
+
+.planner.is-dragging .planner-event {
+  transition: left 90ms ease, width 90ms ease;
+}
+
+.planner-event.is-active {
+  z-index: 3;
+  box-shadow:
+    inset 3px 0 0 var(--accent),
+    0 6px 16px -6px rgba(20, 34, 29, 0.35);
+}
+
+.planner-event.ProseMirror-selectednode {
+  z-index: 2;
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg));
+  box-shadow:
+    inset 3px 0 0 var(--accent),
+    inset 0 0 0 1.5px var(--accent);
+}
+
+/* Typing: the block grows to fit its text and sits above its neighbours,
+   with no ring or wash — just the caret. */
+.planner-event.is-editing {
+  z-index: 4;
+  height: auto;
+  min-height: calc((var(--e, 600) - var(--s, 540)) * var(--ppm) - 2px);
+  overflow: visible;
+  cursor: auto;
+}
+
+.pe-body {
+  flex: 1;
+  min-height: 0;
+  padding: 3px 22px 4px 9px;
+  font-size: calc(13px * var(--text-scale, 1));
+  line-height: 1.35;
+  color: var(--text);
+  outline: none;
+  cursor: inherit;
+}
+
+.planner-event.is-editing .pe-body {
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.planner-event:not(.is-editing) .pe-body {
+  overflow: hidden;
+}
+
+.tiptap .pe-body p,
+.tiptap .pe-body li p {
+  margin: 0;
+  padding: 0;
+}
+
+.tiptap .pe-body > * + * {
+  margin-top: 2px;
+}
+
+.tiptap .pe-body ul,
+.tiptap .pe-body ol {
+  margin: 0;
+  padding-left: 1.2em;
+}
+
+.tiptap .pe-body h1,
+.tiptap .pe-body h2,
+.tiptap .pe-body h3 {
+  margin: 0;
+  font-size: 1.08em;
+}
+
+.planner-event.is-short .pe-body {
+  padding-top: 1px;
+  padding-bottom: 0;
+  font-size: calc(12px * var(--text-scale, 1));
+  line-height: 1.25;
+}
+
+.planner-event.is-tiny .pe-body {
+  padding-top: 0;
+  font-size: calc(10.5px * var(--text-scale, 1));
+  line-height: 1.1;
+}
+
+/* -- chrome ------------------------------------------------------------------- */
+
+.pe-handle {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 9px;
+  z-index: 1;
+  cursor: ns-resize;
+}
+
+/* The edges reach a little past the block, so grabbing its border works. */
+.pe-top {
+  top: -3px;
+}
+
+.pe-bottom {
+  bottom: -3px;
+}
+
+.planner-event.is-tiny .pe-handle {
+  height: 6px;
+}
+
+.pe-time,
+.pe-del {
+  position: absolute;
+  top: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.pe-time {
+  right: 22px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  background: color-mix(in srgb, var(--accent) 13%, var(--bg));
+  white-space: nowrap;
+}
+
+.pe-del {
+  right: 3px;
+  width: 17px;
+  height: 17px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer !important;
+}
+
+.pe-del:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.planner-event.is-tiny .pe-time,
+.planner-event.is-tiny .pe-del {
+  top: -2px;
+}
+
+.planner:not(.is-dragging) .planner-event:hover .pe-time,
+.planner:not(.is-dragging) .planner-event:hover .pe-del,
+.planner-event.ProseMirror-selectednode .pe-time,
+.planner-event.ProseMirror-selectednode .pe-del {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.planner-event.is-active .pe-time {
+  opacity: 1;
+}
+
+.pe-time {
+  pointer-events: none !important;
+}
+
+/* A read-only planner (history previews, exports) is a picture of the day. */
+.tiptap[contenteditable='false'] .planner-event,
+.planner.is-static .planner-event {
+  cursor: default;
+}
+
+.tiptap[contenteditable='false'] .pe-del,
+.planner.is-static .pe-del,
+.tiptap[contenteditable='false'] .pe-handle {
+  display: none;
+}

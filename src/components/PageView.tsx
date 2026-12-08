@@ -7,6 +7,7 @@ import {
   Bold,
   Code,
   Copy,
+  CopyPlus,
   Heading1,
   Heading2,
   Heading3,
@@ -39,14 +40,18 @@ import { randomEmoji } from '../lib/emoji'
 import { cx } from '../lib/util'
 import { PageIcon } from '../lib/icon'
 import { recordPageVersion } from '../lib/history'
+import { hasCrashed } from './ErrorBoundary'
 import { applyCardRefMark, flashBlockText, flashCardRefs, removeCardRefMarks } from '../lib/refs'
+import { copyText } from '../lib/copy'
+import { ownValue } from '../lib/safe-json'
+import { nodesToClipboardText } from '../editor/ClipboardMarkdown'
 import { EmojiPicker } from './EmojiPicker'
 import { CoverPicker } from './CoverPicker'
 import { FindBar } from './FindBar'
 import { SlashMenu, useSuggestionMenu } from './SlashMenu'
 import { MentionMenu } from './MentionMenu'
 import { Menu, Popover } from './Popover'
-import { CardComposer, parseTags, type CardDraft } from './CardComposer'
+import { CardComposer, type CardDraft } from './CardComposer'
 import { LinkMenu } from './LinkMenu'
 import { FootnoteMargin } from './FootnoteMargin'
 import { RowPageProps } from './db/RowPageProps'
@@ -60,6 +65,23 @@ const EMPTY_DOC: JSONContent = { type: 'doc', content: [{ type: 'paragraph' }] }
  * unmount — switching tabs remounts PageView (App keys it by page id), which
  * would otherwise drop the reader back to the top on return. */
 const scrollMemory = new Map<string, number>()
+
+/** Subpage ids whose owner block was CUT (not deleted): the grace deletion
+ * spares them for as long as the clipboard might still hold them, so cut →
+ * think → paste works at human speed. Module scope: the paste often lands in
+ * a DIFFERENT PageView (another page), which is where the entry is cleared. */
+export const cutOwnedPages = new Map<string, number>()
+const CUT_TTL_MS = 30 * 60_000
+
+/** Scroll the container when a drag or band-select approaches its edges. */
+const EDGE_ZONE = 64
+function edgeAutoScroll(el: HTMLElement, clientY: number) {
+  const r = el.getBoundingClientRect()
+  const topGap = clientY - r.top
+  const bottomGap = r.bottom - clientY
+  if (topGap < EDGE_ZONE) el.scrollTop -= Math.ceil((EDGE_ZONE - Math.max(0, topGap)) / 4)
+  else if (bottomGap < EDGE_ZONE) el.scrollTop += Math.ceil((EDGE_ZONE - Math.max(0, bottomGap)) / 4)
+}
 
 /** Subpage/database blocks owned by this doc (created via /page, /table). */
 function scanOwnedPages(doc: PMNode): Set<string> {
@@ -132,7 +154,6 @@ interface ComposerState {
 
 export function PageView({ pageId, peek = false }: { pageId: string; peek?: boolean }) {
   const page = useStore(s => s.pages[pageId])
-  const updateTitle = useStore(s => s.updateTitle)
   const setIcon = useStore(s => s.setIcon)
   const setCover = useStore(s => s.setCover)
   const pendingFocusId = useStore(s => s.pendingFocusId)
@@ -143,6 +164,8 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
   const clearFlash = useStore(s => s.clearFlash)
   const setOpenGroup = useStore(s => s.setOpenGroup)
   const setTagManagerOpen = useStore(s => s.setTagManagerOpen)
+  const copyFootnotes = useStore(s => s.copyFootnotes)
+  const setCopyFootnotes = useStore(s => s.setCopyFootnotes)
 
   const [title, setTitle] = useState(page?.title ?? '')
   const titleRef = useRef<HTMLTextAreaElement>(null)
@@ -154,6 +177,11 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
   const [findOpen, setFindOpen] = useState(false)
   const [findSeed, setFindSeed] = useState('')
   const [findNonce, setFindNonce] = useState(0)
+
+  const autosaveEnabled = useStore(s => s.autosaveEnabled)
+  const [unsaved, setUnsaved] = useState(false)
+  /** 0 = quiet; a timestamp = the "Saved" flash after ⌘S. */
+  const [savedAt, setSavedAt] = useState(0)
 
   const [selMenu, setSelMenu] = useState<SelMenuState | null>(null)
   const [blockMenu, setBlockMenu] = useState<{ pos: number; at: DOMRect } | null>(null)
@@ -175,11 +203,78 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
   )
 
   const jsonRef = useRef<JSONContent | null>(null)
+  /** Latest ProseMirror doc — a reference is free to take per keystroke, and
+   * the immutable doc stays valid even after the editor is destroyed, so
+   * serialization can wait until a save actually happens. */
+  const docRef = useRef<PMNode | null>(null)
   const dirtyRef = useRef(false)
   const timerRef = useRef<number | undefined>(undefined)
   const histTimerRef = useRef<number | undefined>(undefined)
+  const scanTimerRef = useRef<number | undefined>(undefined)
+  const titleTimerRef = useRef<number | undefined>(undefined)
+  const titlePendingRef = useRef<string | null>(null)
   const ownedRef = useRef<Set<string>>(new Set())
   const pendingOwnedDeleteRef = useRef<Map<string, number>>(new Map())
+
+  /** Serialize the latest doc into jsonRef — deferred, save-time-only work. */
+  const snapshotJson = () => {
+    if (docRef.current) jsonRef.current = docRef.current.toJSON() as JSONContent
+    return jsonRef.current
+  }
+
+  /** Push a debounced title edit into the store NOW. Defined up here so the
+   * editor's own timer callbacks (idle history mint) can flush it too. */
+  const flushTitle = () => {
+    window.clearTimeout(titleTimerRef.current)
+    if (titlePendingRef.current !== null) {
+      const t = titlePendingRef.current
+      titlePendingRef.current = null
+      useStore.getState().updateTitle(pageId, t)
+    }
+  }
+
+  /** Owned-subpage bookkeeping: deletion grace timers for blocks that left the
+   * doc, adoption for owned blocks that arrived. Extracted so it can run on a
+   * short debounce instead of per keystroke (it walks the whole doc). */
+  const syncOwnedPages = (doc: PMNode) => {
+    // A crash is not an edit: the doc may be whatever the failure left of it.
+    if (hasCrashed()) return
+    const owned = scanOwnedPages(doc)
+    ownedRef.current.forEach(id => {
+      if (!owned.has(id) && !pendingOwnedDeleteRef.current.has(id)) {
+        const cutAt = cutOwnedPages.get(id)
+        if (cutAt !== undefined && Date.now() - cutAt < CUT_TTL_MS) return
+        const timer = window.setTimeout(() => {
+          pendingOwnedDeleteRef.current.delete(id)
+          const st = useStore.getState()
+          if (st.pages[id] && st.pages[id].parentId === pageId) st.deletePage(id)
+        }, 2500)
+        pendingOwnedDeleteRef.current.set(id, timer)
+      }
+    })
+    owned.forEach(id => {
+      const timer = pendingOwnedDeleteRef.current.get(id)
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        pendingOwnedDeleteRef.current.delete(id)
+      }
+      // An owned block that ARRIVED here (paste, cross-page drag) adopts
+      // its page into this one — the nested structure follows the block.
+      if (!ownedRef.current.has(id)) {
+        cutOwnedPages.delete(id)
+        const st = useStore.getState()
+        if (st.pages[id] && st.pages[id].parentId !== pageId) st.adoptPage(id, pageId)
+      }
+    })
+    ownedRef.current = owned
+  }
+
+  /** A debounced scan must not die with the timer — unmount and window-hide
+   * flush it, or a subpage deletion/adoption inside the last 250ms is lost. */
+  const flushOwnedScan = () => {
+    window.clearTimeout(scanTimerRef.current)
+    if (docRef.current) syncOwnedPages(docRef.current)
+  }
 
   const editor = useEditor({
     extensions,
@@ -213,42 +308,45 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
       }
     },
     onUpdate: ({ editor }) => {
-      jsonRef.current = editor.getJSON()
+      // Keystroke path: take references only. Serializing the doc (getJSON)
+      // and walking it for owned blocks are both O(doc length) and used to
+      // run here, synchronously, before ProseMirror painted the character.
+      docRef.current = editor.state.doc
       dirtyRef.current = true
-      window.clearTimeout(timerRef.current)
-      timerRef.current = window.setTimeout(() => {
-        if (dirtyRef.current && jsonRef.current) {
-          dirtyRef.current = false
-          useStore.getState().updateContent(pageId, jsonRef.current)
-        }
-      }, 400)
-      // History versions mint on idle — a burst of typing coalesces into one.
-      window.clearTimeout(histTimerRef.current)
-      histTimerRef.current = window.setTimeout(() => {
-        const p = useStore.getState().pages[pageId]
-        if (p) recordPageVersion(p, 'idle')
-      }, 5000)
+      const settings = useStore.getState()
+      if (settings.autosaveEnabled) {
+        window.clearTimeout(timerRef.current)
+        timerRef.current = window.setTimeout(() => {
+          if (dirtyRef.current) {
+            dirtyRef.current = false
+            const json = snapshotJson()
+            if (json) useStore.getState().updateContent(pageId, json)
+          }
+        }, settings.autosaveDelayMs)
+        // History versions mint on idle — a burst of typing coalesces into one.
+        window.clearTimeout(histTimerRef.current)
+        histTimerRef.current = window.setTimeout(() => {
+          // A rename may still sit in the title debounce — mint with it, not
+          // the pre-rename store title.
+          flushTitle()
+          const p = useStore.getState().pages[pageId]
+          if (p) recordPageVersion(p, 'idle')
+        }, settings.historyIdleMs)
+      } else {
+        // Manual mode: the edit stays in the editor until ⌘S (or the safety
+        // flush on navigate/hide). No timers — and no idle history versions,
+        // so the step-through holds only deliberately saved states.
+        setUnsaved(true)
+      }
       // Deleting an owning subpage block deletes the subpage itself, after a
-      // short grace period so cut→paste and undo survive.
-      const owned = scanOwnedPages(editor.state.doc)
-      ownedRef.current.forEach(id => {
-        if (!owned.has(id) && !pendingOwnedDeleteRef.current.has(id)) {
-          const timer = window.setTimeout(() => {
-            pendingOwnedDeleteRef.current.delete(id)
-            const st = useStore.getState()
-            if (st.pages[id] && st.pages[id].parentId === pageId) st.deletePage(id)
-          }, 2500)
-          pendingOwnedDeleteRef.current.set(id, timer)
-        }
-      })
-      owned.forEach(id => {
-        const timer = pendingOwnedDeleteRef.current.get(id)
-        if (timer !== undefined) {
-          window.clearTimeout(timer)
-          pendingOwnedDeleteRef.current.delete(id)
-        }
-      })
-      ownedRef.current = owned
+      // short grace period so cut→paste and undo survive. A block that was
+      // CUT gets no timer at all — the clipboard holds it, and pasting it
+      // (here or in another page) is what decides its fate. Debounced: the
+      // 2500ms grace makes 250ms of scan slack invisible to every decision.
+      window.clearTimeout(scanTimerRef.current)
+      scanTimerRef.current = window.setTimeout(() => {
+        if (docRef.current) syncOwnedPages(docRef.current)
+      }, 250)
     },
   })
 
@@ -256,6 +354,55 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
   useEffect(() => {
     if (editor) ownedRef.current = scanOwnedPages(editor.state.doc)
   }, [editor])
+
+  // ⌘X on a selection marks any owned subpage blocks in it as CUT — their
+  // pages then wait on the clipboard instead of dying with the grace timer.
+  // Document CAPTURE, not a listener on the editor: ProseMirror's own cut
+  // handler registered there first and deletes the selection before a later
+  // listener sees it — capture on the document is guaranteed to run before
+  // anything on the editor element.
+  useEffect(() => {
+    if (!editor) return
+    const onCut = (e: ClipboardEvent) => {
+      if (editor.isDestroyed || !editor.view.dom.contains(e.target as globalThis.Node)) return
+      const { from, to } = editor.state.selection
+      editor.state.doc.nodesBetween(from, to, n => {
+        if (n.type.name === 'pageLink' && n.attrs.owner && n.attrs.pageId) {
+          cutOwnedPages.set(n.attrs.pageId as string, Date.now())
+        }
+      })
+    }
+    document.addEventListener('cut', onCut, true)
+    return () => document.removeEventListener('cut', onCut, true)
+  }, [editor])
+
+  // The block menu is open and the user hits ⌘X / ⌘C: they mean the block
+  // the menu is about. Close the menu (keeping the selection it set) and
+  // run the native cut/copy against the refocused editor.
+  useEffect(() => {
+    if (!blockMenu || !editor) return
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
+      const k = e.key.toLowerCase()
+      if (k !== 'x' && k !== 'c') return
+      e.preventDefault()
+      setBlockMenu(null)
+      editor.view.focus()
+      requestAnimationFrame(() => document.execCommand(k === 'x' ? 'cut' : 'copy'))
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [blockMenu, editor])
+
+  // Dragging a block toward the viewport's edge scrolls the page under it —
+  // without this, a long page could only receive drops within one screen.
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const onDragOver = (e: DragEvent) => edgeAutoScroll(el, e.clientY)
+    el.addEventListener('dragover', onDragOver)
+    return () => el.removeEventListener('dragover', onDragOver)
+  }, [])
 
   // Restore the scroll offset this page was left at (see scrollMemory). Runs
   // once the editor's content is in the DOM; re-applied next frame because
@@ -311,8 +458,10 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
   // Navigating away with deletions still pending: apply them now.
   useEffect(
     () => () => {
+      const crashed = hasCrashed()
       pendingOwnedDeleteRef.current.forEach((timer, id) => {
         window.clearTimeout(timer)
+        if (crashed) return
         const st = useStore.getState()
         if (st.pages[id] && st.pages[id].parentId === pageId) st.deletePage(id)
       })
@@ -322,10 +471,12 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
   )
 
   const flushContent = () => {
+    flushTitle()
     window.clearTimeout(timerRef.current)
-    if (dirtyRef.current && jsonRef.current) {
+    if (dirtyRef.current) {
       dirtyRef.current = false
-      useStore.getState().updateContent(pageId, jsonRef.current)
+      const json = snapshotJson()
+      if (json) useStore.getState().updateContent(pageId, json)
     }
   }
 
@@ -334,13 +485,21 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
     () => () => {
       window.clearTimeout(timerRef.current)
       window.clearTimeout(histTimerRef.current)
-      if (dirtyRef.current && jsonRef.current) {
+      // Unmounting because the app crashed, not because the reader left:
+      // keep the last autosave rather than whatever the failure left in the
+      // editor, and sweep no subpages (see hasCrashed).
+      if (hasCrashed()) return
+      flushOwnedScan()
+      flushTitle()
+      if (dirtyRef.current) {
         dirtyRef.current = false
-        useStore.getState().updateContent(pageId, jsonRef.current)
+        const json = snapshotJson()
+        if (json) useStore.getState().updateContent(pageId, json)
       }
       const p = useStore.getState().pages[pageId]
       if (p) recordPageVersion(p, 'switch')
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [pageId],
   )
 
@@ -388,6 +547,61 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
     timer = window.setTimeout(attempt, 60)
     return () => window.clearTimeout(timer)
   }, [flash, pageId, editor, clearFlash])
+
+  // ⌘S — save now, and record a 'manual' history version. With autosave on
+  // it is a way to pin a state; with autosave off it is THE save. The
+  // no-op guard in recordPageVersion keeps repeated presses to one version.
+  useEffect(() => {
+    if (!editor) return
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
+      if (e.key.toLowerCase() !== 's') return
+      const s = useStore.getState()
+      if (!!s.peekPageId !== peek || s.stepper) return
+      e.preventDefault()
+      flushContent()
+      const p = useStore.getState().pages[pageId]
+      if (p) recordPageVersion(p, 'manual')
+      setUnsaved(false)
+      setSavedAt(Date.now())
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor, peek, pageId])
+
+  // The "Saved" flash retires itself.
+  useEffect(() => {
+    if (!savedAt) return
+    const t = window.setTimeout(() => setSavedAt(0), 1400)
+    return () => window.clearTimeout(t)
+  }, [savedAt])
+
+  // Re-enabling autosave adopts whatever is pending right away.
+  useEffect(() => {
+    if (autosaveEnabled) {
+      flushContent()
+      setUnsaved(false)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autosaveEnabled])
+
+  // Safety net for both modes: the window hiding (quit does this) pushes any
+  // unsaved editor content into the store, then runs the vault's pending
+  // sync immediately — the debounce must not outlive the process.
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState !== 'hidden') return
+      if (!dirtyRef.current && titlePendingRef.current === null) return
+      flushOwnedScan()
+      flushContent()
+      setUnsaved(false)
+      void import('../lib/vault').then(v => v.flushVaultSync())
+    }
+    document.addEventListener('visibilitychange', onHide)
+    return () => document.removeEventListener('visibilitychange', onHide)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageId])
 
   // ⌘F — find within this page. Two PageViews can be mounted at once (the
   // main page and the side peek host one each); only the topmost surface
@@ -489,18 +703,34 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
   const runBand = (startX: number, startY: number, ev0: PointerEvent) => {
     document.body.classList.add('is-banding')
     window.getSelection()?.removeAllRanges()
+    let lastRect = { x1: startX, y1: startY, x2: startX, y2: startY }
     const move = (ev: PointerEvent) => {
-      const rect = {
+      lastRect = {
         x1: Math.min(startX, ev.clientX),
         y1: Math.min(startY, ev.clientY),
         x2: Math.max(startX, ev.clientX),
         y2: Math.max(startY, ev.clientY),
       }
-      setBand(rect)
-      applyBand(rect.y1, rect.y2)
+      setBand(lastRect)
+      applyBand(lastRect.y1, lastRect.y2)
     }
+    // Holding the band at the viewport's edge scrolls the page beneath it —
+    // the pointer stands still there, so this cannot ride on pointermove.
+    let raf = 0
+    const tick = () => {
+      const el = scrollRef.current
+      if (el) {
+        const before = el.scrollTop
+        const edgeY = lastRect.y1 < startY ? lastRect.y1 : lastRect.y2
+        edgeAutoScroll(el, edgeY)
+        if (el.scrollTop !== before) applyBand(lastRect.y1, lastRect.y2)
+      }
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
     const up = () => {
       window.removeEventListener('pointermove', move)
+      cancelAnimationFrame(raf)
       document.body.classList.remove('is-banding')
       setBand(null)
       editor?.view.focus()
@@ -515,7 +745,7 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
     const t = e.target as HTMLElement
     if (
       t.closest(
-        'textarea, input, button, a, .dbt, .db-inline, .db-rowprops, .page-icon, .page-cover, .block-handle, .toggle-arrow, .html-block, .image-handle',
+        'textarea, input, button, a, .dbt, .db-inline, .db-rowprops, .page-icon, .page-cover, .block-handle, .toggle-arrow, .html-block, .image-handle, .planner',
       )
     ) {
       return
@@ -548,7 +778,7 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
   }
 
   if (!page) return null
-  const cover = page.cover ? COVERS[page.cover] : null
+  const cover = page.cover ? ownValue(COVERS, page.cover) : null
 
   const onTitleKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter') {
@@ -627,6 +857,13 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
       .run()
     run(editor)
     setBlockMenu(null)
+  }
+
+  const copyBlock = () => {
+    if (!editor || !blockMenu) return
+    const node = editor.state.doc.nodeAt(blockMenu.pos)
+    if (node) void copyText(nodesToClipboardText([node.toJSON() as JSONContent]))
+    closeBlockMenu()
   }
 
   const duplicateBlock = () => {
@@ -715,7 +952,6 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
         id: composer.cardId,
         front: draft.front.trim(),
         back: draft.back.trim(),
-        tags: parseTags(draft.tagsText),
         pageId,
         refs: composer.refs.map(r => ({
           refId: r.refId,
@@ -726,6 +962,7 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
         type: draft.type,
         routine: draft.type === 'routine' ? draft.routine : undefined,
         temp: draft.type === 'temp' ? draft.temp : undefined,
+        difficult: draft.difficult,
       })
     } catch (err) {
       // The card is written before anything that can throw, so it exists —
@@ -811,9 +1048,16 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
             placeholder="Untitled"
             spellCheck={false}
             onChange={e => {
-              setTitle(e.target.value)
-              updateTitle(page.id, e.target.value)
+              const v = e.target.value
+              setTitle(v)
+              // The store write replaces the pages map — every subscriber
+              // re-renders and a vault pass arms — so it lands debounced;
+              // local state keeps the input itself live per keystroke.
+              titlePendingRef.current = v
+              window.clearTimeout(titleTimerRef.current)
+              titleTimerRef.current = window.setTimeout(flushTitle, 300)
             }}
+            onBlur={flushTitle}
             onKeyDown={onTitleKey}
           />
         </div>
@@ -838,6 +1082,17 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
           nonce={findNonce}
           onClose={() => setFindOpen(false)}
         />
+      )}
+
+      {(!autosaveEnabled || savedAt > 0) && (
+        <div
+          className={cx(
+            'save-pill',
+            savedAt > 0 ? 'is-saved' : unsaved ? 'is-unsaved' : undefined,
+          )}
+        >
+          {savedAt > 0 ? 'Saved' : unsaved ? 'Unsaved changes — ⌘S' : 'Autosave off'}
+        </div>
       )}
 
       {blockMenu && (
@@ -902,7 +1157,14 @@ export function PageView({ pageId, peek = false }: { pageId: string; peek?: bool
                 label: 'New card from block',
                 onSelect: cardFromBlock,
               },
-              { icon: Copy, label: 'Duplicate', onSelect: duplicateBlock },
+              { icon: Copy, label: 'Copy', hint: '⌘C', onSelect: copyBlock },
+              { icon: CopyPlus, label: 'Duplicate', onSelect: duplicateBlock },
+              {
+                kind: 'toggle' as const,
+                label: 'Copy includes footnotes',
+                on: copyFootnotes,
+                onSelect: () => setCopyFootnotes(!copyFootnotes),
+              },
               { kind: 'sep' },
               { icon: Trash2, label: 'Delete', danger: true, onSelect: deleteBlock },
             ]}
